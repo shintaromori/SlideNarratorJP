@@ -33,9 +33,12 @@ from .embed import (
     CONTENT_TYPES_NS,
     NS,
     P_NS,
+    PRES_PROPS_CONTENT_TYPE,
     REL_AUDIO,
     SHAPE_NAME_PREFIX,
     VOICE_CREDIT_PREFIX,
+    _presentation_properties_part,
+    _read_presentation_properties,
     _relationships_part,
     _resolve_relationship_target,
     _slide_part_paths,
@@ -795,6 +798,27 @@ def _validate_embedded_output(
         ]
         if wav_types != ["audio/x-wav"]:
             raise ValueError("Output PPTX does not declare WAV as audio/x-wav.")
+
+        properties_part = _presentation_properties_part(archive)
+        if properties_part is None:
+            raise ValueError("Output PPTX has no presentation properties.")
+        property_types = [
+            item.get("ContentType")
+            for item in content_types.findall(f"{{{CONTENT_TYPES_NS}}}Override")
+            if item.get("PartName") == f"/{properties_part}"
+        ]
+        if property_types != [PRES_PROPS_CONTENT_TYPE]:
+            raise ValueError("Output PPTX has an invalid presentation properties content type.")
+        properties = _read_presentation_properties(archive, properties_part)
+        show_properties = properties.findall(f"{{{P_NS}}}showPr")
+        if (
+            len(show_properties) != 1
+            or any(
+                show_properties[0].get(attribute) not in {"1", "true"}
+                for attribute in ("useTimings", "showNarration")
+            )
+        ):
+            raise ValueError("Output PPTX must enable slide timings and narration.")
 
         for page, slide_part in enumerate(slide_parts, 1):
             slide_root = etree.fromstring(archive.read(slide_part))

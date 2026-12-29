@@ -12,6 +12,7 @@ from zipfile import ZipFile
 from lxml import etree
 from pptx import Presentation
 
+from slidenarrator.analysis import analyze_presentation
 from slidenarrator.core import (
     Settings,
     estimate_speech_duration,
@@ -22,6 +23,7 @@ from slidenarrator.core import (
 from slidenarrator.embed import (
     A_NS,
     CONTENT_TYPES_NS,
+    PACKAGE_REL_NS,
     P_NS,
     P14_NS,
     R_NS,
@@ -32,6 +34,7 @@ from slidenarrator.embed import (
 )
 from slidenarrator.generate import build_parser as build_generate_parser
 from slidenarrator.generate import generate_pages
+from slidenarrator.markdown import SlideSection
 from slidenarrator.pronunciation import (
     PronunciationDictionary,
     PronunciationEntry,
@@ -39,6 +42,7 @@ from slidenarrator.pronunciation import (
     load_pronunciation_dictionary,
     sync_pronunciation_dictionary,
 )
+from slidenarrator.workflow import _validate_embedded_output
 
 
 def _wav_bytes(duration: float, sample_rate: int = 8000) -> bytes:
@@ -58,6 +62,20 @@ def _presentation_with_notes(path: Path, note_texts: list[str]) -> Path:
         slide.notes_slide.notes_text_frame.text = text
     presentation.save(path)
     return path
+
+
+def _copy_package_with_changes(
+    source: Path, destination: Path, changes: dict[str, bytes | None]
+) -> None:
+    with ZipFile(source) as original, ZipFile(destination, "w") as modified:
+        names = set(original.namelist())
+        for info in original.infolist():
+            contents = changes.get(info.filename, original.read(info.filename))
+            if contents is not None:
+                modified.writestr(info, contents)
+        for name, contents in changes.items():
+            if name not in names and contents is not None:
+                modified.writestr(name, contents)
 
 
 class PageAndPauseTests(unittest.TestCase):
@@ -405,6 +423,265 @@ class AudioGenerationTests(unittest.TestCase):
 
 
 class PowerPointEmbeddingTests(unittest.TestCase):
+    def test_slideshow_settings_are_enabled_without_changing_other_options(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = _presentation_with_notes(root / "original.pptx", ["台本。"])
+            with ZipFile(original) as archive:
+                properties = etree.fromstring(archive.read("ppt/presProps.xml"))
+            show = etree.Element(
+                f"{{{P_NS}}}showPr",
+                useTimings="0",
+                showNarration="0",
+                loop="1",
+                showAnimation="0",
+            )
+            etree.SubElement(show, f"{{{P_NS}}}present")
+            etree.SubElement(show, f"{{{P_NS}}}sldAll")
+            properties.insert(0, show)
+            source = root / "configured.pptx"
+            _copy_package_with_changes(
+                original,
+                source,
+                {"ppt/presProps.xml": etree.tostring(properties, encoding="UTF-8")},
+            )
+            audio_dir = root / "audio"
+            audio_dir.mkdir()
+            (audio_dir / "slide_001.wav").write_bytes(_wav_bytes(1.0))
+            output = root / "configured_audio.pptx"
+
+            embed_presentation(source, audio_dir, output, 0.75, "VOICEVOX:四国めたん")
+
+            show.set("useTimings", "1")
+            show.set("showNarration", "1")
+            with ZipFile(output) as archive:
+                actual = etree.fromstring(archive.read("ppt/presProps.xml"))
+            self.assertEqual(
+                etree.tostring(actual, method="c14n"),
+                etree.tostring(properties, method="c14n"),
+            )
+            self.assertEqual(
+                Presentation(output).slides[0].notes_slide.notes_text_frame.text,
+                "台本。",
+            )
+
+    def test_new_show_properties_precede_color_history(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = _presentation_with_notes(root / "original.pptx", ["台本。"])
+            with ZipFile(original) as archive:
+                properties = etree.fromstring(archive.read("ppt/presProps.xml"))
+            properties.insert(0, etree.Element(f"{{{P_NS}}}clrMru"))
+            source = root / "color_history.pptx"
+            _copy_package_with_changes(
+                original,
+                source,
+                {"ppt/presProps.xml": etree.tostring(properties)},
+            )
+            audio_dir = root / "audio"
+            audio_dir.mkdir()
+            (audio_dir / "slide_001.wav").write_bytes(_wav_bytes(1.0))
+            output = root / "color_history_audio.pptx"
+
+            embed_presentation(source, audio_dir, output, 0.75, "VOICEVOX:四国めたん")
+
+            with ZipFile(output) as archive:
+                actual = etree.fromstring(archive.read("ppt/presProps.xml"))
+            self.assertEqual(
+                [etree.QName(child).localname for child in actual],
+                ["showPr", "clrMru", "extLst"],
+            )
+
+    def test_embedding_reports_malformed_presentation_properties(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = _presentation_with_notes(root / "original.pptx", ["台本。"])
+            source = root / "malformed.pptx"
+            _copy_package_with_changes(
+                original,
+                source,
+                {"ppt/presProps.xml": b"<invalid"},
+            )
+            audio_dir = root / "audio"
+            audio_dir.mkdir()
+            (audio_dir / "slide_001.wav").write_bytes(_wav_bytes(1.0))
+            output = root / "malformed_audio.pptx"
+
+            with self.assertRaisesRegex(ValueError, "presentation properties.*invalid"):
+                embed_presentation(source, audio_dir, output, 0.75, "VOICEVOX:四国めたん")
+            self.assertFalse(output.exists())
+
+    def test_embedding_creates_missing_presentation_properties(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = _presentation_with_notes(root / "original.pptx", ["台本。"])
+            with ZipFile(original) as archive:
+                relationships = etree.fromstring(
+                    archive.read("ppt/_rels/presentation.xml.rels")
+                )
+                content_types = etree.fromstring(archive.read("[Content_Types].xml"))
+            for item in list(relationships):
+                if item.get("Type") == f"{R_NS}/presProps":
+                    relationships.remove(item)
+            for item in list(content_types):
+                if item.get("PartName") == "/ppt/presProps.xml":
+                    content_types.remove(item)
+            source = root / "without_properties.pptx"
+            _copy_package_with_changes(
+                original,
+                source,
+                {
+                    "ppt/presProps.xml": None,
+                    "ppt/_rels/presentation.xml.rels": etree.tostring(relationships),
+                    "[Content_Types].xml": etree.tostring(content_types),
+                },
+            )
+            audio_dir = root / "audio"
+            audio_dir.mkdir()
+            (audio_dir / "slide_001.wav").write_bytes(_wav_bytes(1.0))
+            output = root / "new_properties.pptx"
+
+            embed_presentation(source, audio_dir, output, 0.75, "VOICEVOX:四国めたん")
+
+            with ZipFile(output) as archive:
+                properties = etree.fromstring(archive.read("ppt/presProps.xml"))
+                show = properties.find(f"{{{P_NS}}}showPr")
+                self.assertIsNotNone(show)
+                self.assertEqual(show.get("useTimings"), "1")
+                self.assertEqual(show.get("showNarration"), "1")
+                relationships = etree.fromstring(
+                    archive.read("ppt/_rels/presentation.xml.rels")
+                )
+                matching = [
+                    item
+                    for item in relationships.findall(f"{{{PACKAGE_REL_NS}}}Relationship")
+                    if item.get("Type") == f"{R_NS}/presProps"
+                ]
+                self.assertEqual(len(matching), 1)
+                self.assertEqual(matching[0].get("Target"), "presProps.xml")
+                content_types = etree.fromstring(archive.read("[Content_Types].xml"))
+                matching_types = [
+                    item.get("ContentType")
+                    for item in content_types.findall(f"{{{CONTENT_TYPES_NS}}}Override")
+                    if item.get("PartName") == "/ppt/presProps.xml"
+                ]
+                self.assertEqual(
+                    matching_types,
+                    ["application/vnd.openxmlformats-officedocument.presentationml.presProps+xml"],
+                )
+            self.assertEqual(len(Presentation(output).slides), 1)
+
+    def test_embedding_preserves_nonstandard_properties_part(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = _presentation_with_notes(root / "original.pptx", ["台本。"])
+            with ZipFile(original) as archive:
+                properties = etree.fromstring(archive.read("ppt/presProps.xml"))
+                relationships = etree.fromstring(
+                    archive.read("ppt/_rels/presentation.xml.rels")
+                )
+                content_types = etree.fromstring(archive.read("[Content_Types].xml"))
+            show = etree.Element(f"{{{P_NS}}}showPr", loop="1", useTimings="0")
+            properties.insert(0, show)
+            for item in relationships:
+                if item.get("Type") == f"{R_NS}/presProps":
+                    item.set("Target", "custom/presentation-settings.xml")
+            for item in content_types:
+                if item.get("PartName") == "/ppt/presProps.xml":
+                    item.set("PartName", "/ppt/custom/presentation-settings.xml")
+            source = root / "custom_properties.pptx"
+            _copy_package_with_changes(
+                original,
+                source,
+                {
+                    "ppt/presProps.xml": None,
+                    "ppt/custom/presentation-settings.xml": etree.tostring(properties),
+                    "ppt/_rels/presentation.xml.rels": etree.tostring(relationships),
+                    "[Content_Types].xml": etree.tostring(content_types),
+                },
+            )
+            audio_dir = root / "audio"
+            audio_dir.mkdir()
+            (audio_dir / "slide_001.wav").write_bytes(_wav_bytes(1.0))
+            output = root / "custom_properties_audio.pptx"
+
+            embed_presentation(source, audio_dir, output, 0.75, "VOICEVOX:四国めたん")
+
+            with ZipFile(output) as archive:
+                self.assertNotIn("ppt/presProps.xml", archive.namelist())
+                actual = etree.fromstring(
+                    archive.read("ppt/custom/presentation-settings.xml")
+                )
+                show = actual.find(f"{{{P_NS}}}showPr")
+                self.assertIsNotNone(show)
+                self.assertEqual(
+                    dict(show.attrib),
+                    {"loop": "1", "useTimings": "1", "showNarration": "1"},
+                )
+                relationships = etree.fromstring(
+                    archive.read("ppt/_rels/presentation.xml.rels")
+                )
+                matching = [
+                    item.get("Target")
+                    for item in relationships
+                    if item.get("Type") == f"{R_NS}/presProps"
+                ]
+                self.assertEqual(matching, ["custom/presentation-settings.xml"])
+            self.assertEqual(len(Presentation(output).slides), 1)
+
+    def test_output_validation_rejects_disabled_slideshow_options(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = _presentation_with_notes(root / "original.pptx", ["台本。"])
+            audio_dir = root / "audio"
+            audio_dir.mkdir()
+            (audio_dir / "slide_001.wav").write_bytes(_wav_bytes(1.0))
+            output = root / "audio.pptx"
+            embed_presentation(source, audio_dir, output, 0.75, "VOICEVOX:四国めたん")
+            analysis = analyze_presentation(source, root / "work")
+            narration = {1: SlideSection(page=1, title="Slide 1", body="台本。")}
+
+            with ZipFile(output) as archive:
+                original_properties = archive.read("ppt/presProps.xml")
+            for attribute in ("useTimings", "showNarration"):
+                with self.subTest(attribute=attribute):
+                    properties = etree.fromstring(original_properties)
+                    show = properties.find(f"{{{P_NS}}}showPr")
+                    self.assertIsNotNone(show)
+                    show.set(attribute, "0")
+                    invalid = root / f"disabled_{attribute}.pptx"
+                    _copy_package_with_changes(
+                        output,
+                        invalid,
+                        {"ppt/presProps.xml": etree.tostring(properties)},
+                    )
+                    with self.assertRaisesRegex(ValueError, "timings and narration"):
+                        _validate_embedded_output(
+                            original_path=source,
+                            output_path=invalid,
+                            audio_dir=audio_dir,
+                            narration=narration,
+                            analysis=analysis,
+                            slide_pause=0.75,
+                            voice_credit="VOICEVOX:四国めたん",
+                        )
+            malformed = root / "malformed_output.pptx"
+            _copy_package_with_changes(
+                output,
+                malformed,
+                {"ppt/presProps.xml": b"<invalid"},
+            )
+            with self.assertRaisesRegex(ValueError, "presentation properties.*invalid"):
+                _validate_embedded_output(
+                    original_path=source,
+                    output_path=malformed,
+                    audio_dir=audio_dir,
+                    narration=narration,
+                    analysis=analysis,
+                    slide_pause=0.75,
+                    voice_credit="VOICEVOX:四国めたん",
+                )
+
     def test_slide_transition_updates_compatibility_branches(self) -> None:
         mc_ns = "http://schemas.openxmlformats.org/markup-compatibility/2006"
         root = etree.Element(
@@ -487,9 +764,19 @@ class PowerPointEmbeddingTests(unittest.TestCase):
                         continue
                     if name.startswith("ppt/slides/_rels/slide") and name.endswith(".rels"):
                         continue
-                    if name == "[Content_Types].xml":
+                    if name in {"[Content_Types].xml", "ppt/presProps.xml"}:
                         continue
                     self.assertEqual(archive.read(name), contents, name)
+
+                properties = etree.fromstring(archive.read("ppt/presProps.xml"))
+                show = properties.find(f"{{{P_NS}}}showPr")
+                self.assertIsNotNone(show)
+                self.assertEqual(show.get("useTimings"), "1")
+                self.assertEqual(show.get("showNarration"), "1")
+                self.assertLess(
+                    properties.index(show),
+                    properties.index(properties.find(f"{{{P_NS}}}extLst")),
+                )
 
                 slide_xml = etree.fromstring(archive.read("ppt/slides/slide1.xml"))
                 transition = slide_xml.find(f"{{{P_NS}}}transition")

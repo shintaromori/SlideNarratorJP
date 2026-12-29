@@ -1,6 +1,6 @@
 # SlideNarratorJP
 
-SlideNarratorJP v1.0.0 は、PowerPointから講義台本を抽出・作成し、日本語・英語の音声を生成して音声付きPowerPointを作るためのPython/uvプロジェクトです。台本の作成と読み上げ台本への変換はCopilotが担当し、教員が確認した `narration.md` を正本として扱います。Pythonパッケージ名とCLIコマンドは `slidenarrator` です。
+SlideNarratorJP v1.0.0 は、PowerPoint講義資料から日本語の音声付きオンデマンド教材を生成するPython/uvプロジェクトです。GitHub CopilotなどのAIエージェントと連携して講義台本を作成・精査し、教員が確認・修正した `narration.md` を正本として扱います。Pythonパッケージ名とCLIコマンドは `slidenarrator` です。
 
 **v1.0.0はmacOS専用です。** Windows・Linuxへの対応は将来の開発課題であり、今回はサポートしません。
 
@@ -23,8 +23,8 @@ SlideNarratorJP v1.0.0 は、PowerPointから講義台本を抽出・作成し�
 - 英文音声にはmacOS標準の `say` と `afconvert` を利用します。既定の英語話者はSamanthaです。
 
 ```sh
-git clone https://github.com/shintaromori/slidenarrator-jp.git
-cd slidenarrator-jp
+git clone https://github.com/shintaromori/SlideNarratorJP.git
+cd SlideNarratorJP
 uv sync --locked
 ```
 
@@ -41,6 +41,12 @@ curl http://127.0.0.1:50021/version
 このプロジェクトをVS Codeで開くと、[`.github/skills/slidenarrator/SKILL.md`](.github/skills/slidenarrator/SKILL.md) と[正式仕様書](docs/SlideNarrator_v1.0.0_SPEC.md)をCopilotの講義制作に利用できます。Copilot Chatで `/slidenarrator` を実行するか、講義教材の生成を自然言語で依頼してください。
 
 ## 基本の使い方
+
+| ディレクトリ | 役割 |
+| --- | --- |
+| `Input/` | 教員が用意した入力PPTX。原本は変更しません。 |
+| `Output/` | 完成した音声付きPPTX。 |
+| `Work/` | 講義ごとの解析結果、台本、音声、生成履歴。 |
 
 1. 講義PPTXを `Input/` に置きます。複数ある場合は `--pptx` で対象を指定します。
 2. Copilot Chatで `/slidenarrator` を実行し、講義教材の生成を依頼します。
@@ -111,7 +117,7 @@ uv run slidenarrator play --list
 
 音声は `Work/<講義>/audio/<PPTX名>/` にページごとに保存されます。同じ入力・台本・辞書・音声設定の生成物は再利用し、変更されたページだけを再生成します。過去のWAVバージョンも `Work/<講義>/audio/versions/` に保持します。Workの中間生成物を自動削除するCLIはありません。
 
-埋め込み時は、確認済みの日本語台本を出力PPTXの発表者ノートへ設定します。元PPTXは変更せず、Outputに存在するファイルも上書きしません。音声終了後のページ送り時間は、WAVの実再生時間と `slide_pause` の合計です。既存の `p:transition` は `mc:AlternateContent` のChoice/Fallbackを含めて更新し、クリックによるページ送りも有効にします。
+埋め込み時は、確認済みの日本語台本を出力PPTXの発表者ノートへ設定します。元PPTXは変更せず、Outputに存在するファイルも上書きしません。スライドショーの「タイミングを使用」と「ナレーションの再生」を有効にし、音声終了後のページ送り時間はWAVの実再生時間と `slide_pause` の合計にします。既存の `p:transition` は `mc:AlternateContent` のChoice/Fallbackを含めて更新し、クリックによるページ送りも有効にします。
 
 `status` と `embed` は生成物の数、ノート、WAV埋め込み、PowerPointパッケージ、ページ送り時間を検証します。Mac版PowerPointでの実再生確認は別途必要です。
 
@@ -138,6 +144,24 @@ lecture = ["dictionaries/lectures/statistics-lecture-12.json"]
 - アーサー・サミュエル
 
 `accent_type: null` の項目は警告してスキップしますが、教材生成を停止しません。未登録の専門用語・人名はCopilotが初期値を提案します。教員から修正指示があった場合は該当項目を更新して `confirmed` にします。VOICEVOX辞書との不一致は上書きせず、明示的な確認を求めます。
+
+新しい読みを登録するには、共通辞書などの `entries` に項目を追加します。表層形と読みはカタカナ、別名は読み上げ台本で使用する表記を指定し、初期アクセントは `provisional` とします。読みとアクセントを確認した項目は `confirmed` に変更します。
+
+```json
+{
+  "id": "sample-term",
+  "surface": "データサイエンス",
+  "pronunciation": "データサイエンス",
+  "aliases": ["でーたさいえんす"],
+  "accent_type": 0,
+  "preview_accents": ["flat", "head", "tail"],
+  "word_type": "PROPER_NOUN",
+  "priority": 5,
+  "status": "provisional"
+}
+```
+
+既存項目の読みやアクセントを修正する場合は該当項目を編集し、ほかの確認済み項目を維持します。辞書の変更後は `uv run slidenarrator sync-dictionary` でVOICEVOXに反映します。同じ表層形に異なる設定がVOICEVOX側ですでに登録されている場合は同期が停止するため、対象項目をVOICEVOX側で確認・修正してから再同期してください。
 
 複合語を複数のアクセント句として登録する場合は、親項目の読みを各句の連結にし、`accent_phrases` に句ごとのsurface・読み・accent_typeを指定します。読み上げ台本では句間にスペースを入れ、VOICEVOXユーザー辞書には各句を個別登録します。
 

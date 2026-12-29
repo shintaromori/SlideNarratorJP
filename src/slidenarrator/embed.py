@@ -34,6 +34,10 @@ CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types
 REL_AUDIO = f"{R_NS}/audio"
 REL_IMAGE = f"{R_NS}/image"
 REL_MEDIA = "http://schemas.microsoft.com/office/2007/relationships/media"
+REL_PRES_PROPS = f"{R_NS}/presProps"
+PRES_PROPS_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.presentationml.presProps+xml"
+)
 
 P14_MEDIA_EXT_URI = "{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}"
 NS = {"a": A_NS, "p": P_NS, "r": R_NS}
@@ -107,6 +111,44 @@ def _resolve_relationship_target(slide_part: str, target: str) -> str:
     if target.startswith("/"):
         return target.lstrip("/")
     return posixpath.normpath(posixpath.join(posixpath.dirname(slide_part), target))
+
+
+def _presentation_properties_part(archive: ZipFile) -> str | None:
+    presentation_part = "ppt/presentation.xml"
+    relationships = etree.fromstring(
+        archive.read(_relationships_part(presentation_part))
+    )
+    matching = [
+        item
+        for item in relationships.findall(_qn(PACKAGE_REL_NS, "Relationship"))
+        if item.get("Type") == REL_PRES_PROPS
+    ]
+    if len(matching) > 1:
+        raise ValueError("PowerPoint contains multiple presentation properties relationships.")
+    if not matching:
+        return None
+    relationship = matching[0]
+    target = relationship.get("Target")
+    if relationship.get("TargetMode") == "External" or not target:
+        raise ValueError("PowerPoint presentation properties relationship is invalid.")
+    part = _resolve_relationship_target(presentation_part, target)
+    if part not in archive.namelist():
+        raise ValueError(f"PowerPoint presentation properties part is missing: {part}")
+    return part
+
+
+def _read_presentation_properties(
+    archive: ZipFile, properties_part: str
+) -> etree._Element:
+    try:
+        properties = etree.fromstring(archive.read(properties_part))
+    except etree.XMLSyntaxError as exc:
+        raise ValueError(
+            f"PowerPoint presentation properties XML is invalid: {properties_part}"
+        ) from exc
+    if properties.tag != _qn(P_NS, "presentationPr"):
+        raise ValueError("PowerPoint presentation properties have an invalid root.")
+    return properties
 
 
 def _new_relationship_id(relationships: etree._Element, base: str) -> str:
@@ -789,6 +831,72 @@ def _ensure_content_types(root: etree._Element) -> None:
             first_override += 1
 
 
+def _enable_slideshow_options(
+    archive: ZipFile,
+    content_types: etree._Element,
+    updates: dict[str, bytes],
+) -> None:
+    properties_part = _presentation_properties_part(archive)
+    if properties_part is None:
+        properties_part = "ppt/presProps.xml"
+        relationships_part = _relationships_part("ppt/presentation.xml")
+        relationships = etree.fromstring(archive.read(relationships_part))
+        relationship_id = _new_relationship_id(
+            relationships, "rIdSlideNarratorPresProps"
+        )
+        _add_relationship(
+            relationships, relationship_id, REL_PRES_PROPS, "presProps.xml"
+        )
+        updates[relationships_part] = _serialize_xml(relationships)
+
+    if properties_part in archive.namelist():
+        properties = _read_presentation_properties(archive, properties_part)
+    else:
+        properties = etree.Element(
+            _qn(P_NS, "presentationPr"), nsmap={"p": P_NS}
+        )
+
+    show_properties = properties.findall(_qn(P_NS, "showPr"))
+    if len(show_properties) > 1:
+        raise ValueError("PowerPoint contains multiple slide show properties.")
+    if show_properties:
+        show = show_properties[0]
+    else:
+        show = etree.Element(_qn(P_NS, "showPr"))
+        following = next(
+            (
+                child
+                for child in properties
+                if child.tag in {_qn(P_NS, "clrMru"), _qn(P_NS, "extLst")}
+            ),
+            None,
+        )
+        if following is None:
+            properties.append(show)
+        else:
+            properties.insert(properties.index(following), show)
+    show.set("useTimings", "1")
+    show.set("showNarration", "1")
+    updates[properties_part] = _serialize_xml(properties)
+
+    overrides = [
+        item
+        for item in content_types.findall(_qn(CONTENT_TYPES_NS, "Override"))
+        if item.get("PartName") == f"/{properties_part}"
+    ]
+    if len(overrides) > 1:
+        raise ValueError("PowerPoint contains duplicate presentation properties content types.")
+    if overrides:
+        overrides[0].set("ContentType", PRES_PROPS_CONTENT_TYPE)
+    else:
+        etree.SubElement(
+            content_types,
+            _qn(CONTENT_TYPES_NS, "Override"),
+            PartName=f"/{properties_part}",
+            ContentType=PRES_PROPS_CONTENT_TYPE,
+        )
+
+
 def _write_package(
     input_path: Path,
     output_path: Path,
@@ -817,6 +925,15 @@ def _write_package(
                 else:
                     data = source.read(info.filename)
                 destination.writestr(info, data)
+
+            for part, data in updates.items():
+                if part not in existing_names:
+                    destination.writestr(
+                        part,
+                        data,
+                        compress_type=ZIP_DEFLATED,
+                        compresslevel=6,
+                    )
 
             for part, media_source in media_files.items():
                 if part in existing_names:
@@ -887,6 +1004,7 @@ def embed_presentation(
 
         content_types = etree.fromstring(archive.read("[Content_Types].xml"))
         _ensure_content_types(content_types)
+        _enable_slideshow_options(archive, content_types, updates)
         updates["[Content_Types].xml"] = _serialize_xml(content_types)
         icon_part = _choose_icon_part(existing_names, archive)
         media_files[icon_part] = TRANSPARENT_PNG
