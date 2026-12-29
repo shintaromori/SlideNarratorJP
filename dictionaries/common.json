@@ -1,0 +1,150 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "alan-turing",
+      "surface": "アランチューリング",
+      "pronunciation": "アランチューリング",
+      "status": "confirmed",
+      "aliases": [
+        "あらん・ちゅーりんぐ",
+        "あらんちゅーりんぐ"
+      ],
+      "accent_type": 0,
+      "preview_accents": [
+        "flat",
+        "head",
+        "tail"
+      ],
+      "word_type": "PROPER_NOUN",
+      "priority": 5
+    },
+    {
+      "id": "john-von-neumann",
+      "surface": "ジョンフォンノイマン",
+      "pronunciation": "ジョンフォンノイマン",
+      "status": "confirmed",
+      "aliases": [
+        "じょん・ふぉん・のいまん",
+        "じょんふぉんのいまん"
+      ],
+      "accent_type": 0,
+      "preview_accents": [
+        "flat",
+        "head",
+        "tail"
+      ],
+      "word_type": "PROPER_NOUN",
+      "priority": 5
+    },
+    {
+      "id": "john-mccarthy",
+      "surface": "ジョンマッカーシー",
+      "pronunciation": "ジョンマッカーシー",
+      "status": "confirmed",
+      "aliases": [
+        "じょん・まっかーしー",
+        "じょんまっかーしー"
+      ],
+      "accent_type": 0,
+      "preview_accents": [
+        "flat",
+        "head",
+        "tail"
+      ],
+      "word_type": "PROPER_NOUN",
+      "priority": 5
+    },
+    {
+      "id": "arthur-samuel",
+      "surface": "アーサーサミュエル",
+      "pronunciation": "アーサーサミュエル",
+      "status": "confirmed",
+      "aliases": [
+        "あーさー・さみゅえる",
+        "あーさーさみゅえる"
+      ],
+      "accent_type": 0,
+      "preview_accents": [
+        "flat",
+        "head",
+        "tail"
+      ],
+      "word_type": "PROPER_NOUN",
+      "priority": 5
+    },
+    {
+      "id": "project-2501",
+      "surface": "プロジェクトニゴゼロイチ",
+      "pronunciation": "プロジェクトニゴゼロイチ",
+      "status": "provisional",
+      "aliases": [
+        "ぷろじぇくと に ご ぜろ いち",
+        "ぷろじぇくとにごぜろいち",
+        "プロジェクト2501",
+        "プロジェクト２５０１"
+      ],
+      "accent_type": 0,
+      "preview_accents": [
+        "flat",
+        "head",
+        "tail"
+      ],
+      "word_type": "PROPER_NOUN",
+      "priority": 5
+    },
+    {
+      "id": "if-then",
+      "surface": "イフゼン",
+      "pronunciation": "イフゼン",
+      "status": "provisional",
+      "aliases": [
+        "いふぜん"
+      ],
+      "accent_type": 0,
+      "preview_accents": [
+        "flat",
+        "head",
+        "tail"
+      ],
+      "word_type": "COMMON_NOUN",
+      "priority": 5
+    },
+    {
+      "id": "letter-w",
+      "surface": "ダブリュー",
+      "pronunciation": "ダブリュー",
+      "status": "provisional",
+      "aliases": [
+        "だぶりゅー"
+      ],
+      "accent_type": 0,
+      "preview_accents": [
+        "flat",
+        "head",
+        "tail"
+      ],
+      "word_type": "COMMON_NOUN",
+      "priority": 5
+    },
+    {
+      "id": "stable-diffusion",
+      "surface": "ステーブルディフュージョン",
+      "pronunciation": "ステーブルディフュージョン",
+      "status": "provisional",
+      "aliases": [
+        "すてーぶるでぃふゅーじょん",
+        "すてーぶる でぃふゅーじょん",
+        "Stable Diffusion"
+      ],
+      "accent_type": 0,
+      "preview_accents": [
+        "flat",
+        "head",
+        "tail"
+      ],
+      "word_type": "PROPER_NOUN",
+      "priority": 5
+    }
+  ]
+}

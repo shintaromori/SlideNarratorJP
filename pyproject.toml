@@ -1,0 +1,24 @@
+[project]
+name = "slidenarrator"
+version = "1.0.0"
+description = "SlideNarratorJP: Copilot-assisted lecture narration and audio PowerPoint production"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+classifiers = [
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3 :: Only",
+]
+dependencies = [
+    "lxml>=5.3",
+    "python-pptx>=1.0.2",
+    "requests>=2.34.2",
+]
+
+[project.scripts]
+slidenarrator = "slidenarrator.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"

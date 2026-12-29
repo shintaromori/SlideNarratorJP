@@ -1,0 +1,175 @@
+# SlideNarratorJP
+
+SlideNarratorJP v1.0.0 は、PowerPointから講義台本を抽出・作成し、日本語・英語の音声を生成して音声付きPowerPointを作るためのPython/uvプロジェクトです。台本の作成と読み上げ台本への変換はCopilotが担当し、教員が確認した `narration.md` を正本として扱います。Pythonパッケージ名とCLIコマンドは `slidenarrator` です。
+
+**v1.0.0はmacOS専用です。** Windows・Linuxへの対応は将来の開発課題であり、今回はサポートしません。
+
+**English:** SlideNarratorJP creates narrated PowerPoint lectures with Copilot-assisted scripts. It uses VOICEVOX for Japanese and macOS `say` for selected English passages. Version 1.0.0 supports macOS only; Windows and Linux are future work.
+
+## 特徴
+
+- PPTXからスライドのテキスト、座標、埋め込み画像、GIF、既存ノートなどを抽出します。
+- 既存ノートを尊重し、不足する台本はCopilotが作成して教員が確認します。
+- 日本語はVOICEVOX、指定した英文はmacOS標準の `say` を使い、1スライドにつき1 WAVを生成します。
+- 発音辞書とページ単位の音声キャッシュを利用し、確定した日本語台本を出力PPTXの発表者ノートに保存します。
+- 入力PPTXを変更せず、音声の実測時間に基づいて自動ページ送りを設定します。
+
+## 動作環境とインストール
+
+- macOS、Python 3.12以上
+- [uv](https://docs.astral.sh/uv/)
+- Copilot Skillを利用できるVS CodeとGitHub Copilot
+- [VOICEVOX](https://voicevox.hiroshiba.jp/)（既定API: `http://127.0.0.1:50021`）
+- 英文音声にはmacOS標準の `say` と `afconvert` を利用します。既定の英語話者はSamanthaです。
+
+```sh
+git clone https://github.com/shintaromori/slidenarrator-jp.git
+cd slidenarrator-jp
+uv sync --locked
+```
+
+VOICEVOXを起動し、ローカルAPIに接続できることを確認します。エンジンのURLや話者などは `config.toml` で設定できます。
+
+```sh
+curl http://127.0.0.1:50021/version
+```
+
+本体はスライドのPDF変換や画像レンダリングを行いません。CopilotはPowerPointの実画面、Computer Use、MCPなど、利用可能な適切な手段で全スライドを視覚的に確認します。抽出したテキストや画像はその補助であり、視覚的な確認の代わりにはなりません。
+
+## Copilot Skill
+
+このプロジェクトをVS Codeで開くと、[`.github/skills/slidenarrator/SKILL.md`](.github/skills/slidenarrator/SKILL.md) と[正式仕様書](docs/SlideNarrator_v1.0.0_SPEC.md)をCopilotの講義制作に利用できます。Copilot Chatで `/slidenarrator` を実行するか、講義教材の生成を自然言語で依頼してください。
+
+## 基本の使い方
+
+1. 講義PPTXを `Input/` に置きます。複数ある場合は `--pptx` で対象を指定します。
+2. Copilot Chatで `/slidenarrator` を実行し、講義教材の生成を依頼します。
+3. `Work/<講義名>-<識別子>/narration.md` をVS Codeで確認・修正します。
+4. 確認が終わったらCopilotに生成を指示します。
+5. 完成したPPTXは `Output/` に保存されます。
+
+手動でCLIを実行する場合:
+
+```sh
+uv run slidenarrator analyze
+uv run slidenarrator status
+```
+
+`analyze` はスライド解析結果、埋め込み画像、台本Markdownの初期ファイルを `Work/` に作成します。PPTXの発表者ノートがある場合、初回に `narration.md` へスライドごとに抽出します。既存の `narration.md` と `narration_kana.md` は再実行時に上書きしません。
+
+講義時間の目安は必要に応じて指定します。内容を不自然に引き延ばす指示にはなりません。
+
+```sh
+uv run slidenarrator analyze --target-minutes 20
+```
+
+## 台本Markdown
+
+各Markdownは次の形式で、スライド番号とタイトルごとに区切ります。
+
+```markdown
+# 講義タイトル
+
+## Slide 1: スライドタイトル
+
+ここに確認済みの日本語講義台本を書きます。
+
+## Slide 2: 次のタイトル
+
+次のスライドの台本です。
+```
+
+- `narration.md` は日本語台本の正本です。既存ノートから抽出した台本もこのファイルで管理します。Copilotは確認済みの文章を勝手に書き換えません。
+- 台本がないページだけCopilotが日本語台本を作成します。教員の確認前に、そのページの音声生成へ進みません。
+- `narration_kana.md` は読み上げ用台本です。Copilotが内容を理解した上で変換し、教員による確認は必須ではありません。
+- 英語音声の対象にする英文は`narration_kana.md`でも英語の綴りを保ちます。英語の人名・専門用語・略語・製品名は日本語で一般的な読みに変換し、VOICEVOXと発音辞書を利用します。
+- スライド見出し以外の本文は読み上げる文章として記述し、装飾記法や箇条書き記号は使わず、段落は空行で区切ります。
+- 既存のひらがなノートは初回解析時に読み上げ台本へ取り込みます。
+- 日本語台本を変更したページだけ、読み上げ台本とWAVが古い状態として検出されます。Copilotは対象ページのみ更新します。
+
+必要なら確認状態をCLIから記録できます。
+
+```sh
+uv run slidenarrator approve-scripts --pages 3,5
+uv run slidenarrator mark-kana-current --pages 3,5
+```
+
+## 音声生成・埋め込み
+
+既定値はVOICEVOXの四国めたん・ノーマル（スタイルID `2`）、話速 `1.0`、音高 `0.0`、抑揚 `1.0`、音量 `1.0`、文末の間 `0.5` 秒、段落間 `1.2` 秒、スライド間 `1.0` 秒です。`config.toml` または実行時オプションで変更できます。
+
+英文音声は`config.toml`の`[english_tts]`で設定します。既定のエンジンは`macos_say`、話者は`Samantha`、言語切り替え時の間隔は`0.25`秒です。英文部分はmacOS `say`で合成し、VOICEVOX音声に合わせてWAV形式と音量を整えて結合します。日本語のみのページには`say`を起動しません。
+
+音声付きPPTXの表紙には、利用規約に従い、実際に使用した話者の `VOICEVOX:<話者名>` クレジットを表示します。利用前に、[VOICEVOXの利用規約](https://voicevox.hiroshiba.jp/term/)と[四国めたん等の音声ライブラリ利用規約](https://zunko.jp/con_ongen_kiyaku.html)を確認してください。話者を変更する場合は、使用する音声ライブラリの規約も確認してください。[VOICEVOX:四国めたん](https://voicevox.hiroshiba.jp/product/shikoku_metan/)
+
+```sh
+uv run slidenarrator synthesize
+uv run slidenarrator synthesize --pages 2
+uv run slidenarrator embed
+uv run slidenarrator play --list
+```
+
+音声は `Work/<講義>/audio/<PPTX名>/` にページごとに保存されます。同じ入力・台本・辞書・音声設定の生成物は再利用し、変更されたページだけを再生成します。過去のWAVバージョンも `Work/<講義>/audio/versions/` に保持します。Workの中間生成物を自動削除するCLIはありません。
+
+埋め込み時は、確認済みの日本語台本を出力PPTXの発表者ノートへ設定します。元PPTXは変更せず、Outputに存在するファイルも上書きしません。音声終了後のページ送り時間は、WAVの実再生時間と `slide_pause` の合計です。既存の `p:transition` は `mc:AlternateContent` のChoice/Fallbackを含めて更新し、クリックによるページ送りも有効にします。
+
+`status` と `embed` は生成物の数、ノート、WAV埋め込み、PowerPointパッケージ、ページ送り時間を検証します。Mac版PowerPointでの実再生確認は別途必要です。
+
+## 発音辞書
+
+辞書はJSON形式でGit管理します。適用順は共通、分野別、講義別です。後のレイヤーは同じIDの項目を置き換えられます。
+
+- `dictionaries/common.json`
+- `dictionaries/disciplines/`
+- `dictionaries/lectures/`
+
+有効な分野別・講義別辞書は `config.toml` の `[dictionaries]` にパスを追加します。既定の共通辞書には次の4名を `confirmed`, `accent_type: 0` で登録しています。
+
+```toml
+[dictionaries]
+common = "dictionaries/common.json"
+discipline = ["dictionaries/disciplines/statistics.json"]
+lecture = ["dictionaries/lectures/statistics-lecture-12.json"]
+```
+
+- アラン・チューリング
+- ジョン・フォン・ノイマン
+- ジョン・マッカーシー
+- アーサー・サミュエル
+
+`accent_type: null` の項目は警告してスキップしますが、教材生成を停止しません。未登録の専門用語・人名はCopilotが初期値を提案します。教員から修正指示があった場合は該当項目を更新して `confirmed` にします。VOICEVOX辞書との不一致は上書きせず、明示的な確認を求めます。
+
+複合語を複数のアクセント句として登録する場合は、親項目の読みを各句の連結にし、`accent_phrases` に句ごとのsurface・読み・accent_typeを指定します。読み上げ台本では句間にスペースを入れ、VOICEVOXユーザー辞書には各句を個別登録します。
+
+```json
+{
+  "surface": "ヤマダタロウ",
+  "pronunciation": "ヤマダタロウ",
+  "accent_type": null,
+  "accent_phrases": [
+    {"surface": "ヤマダ", "pronunciation": "ヤマダ", "accent_type": 0},
+    {"surface": "タロウ", "pronunciation": "タロウ", "accent_type": 0}
+  ]
+}
+```
+
+```sh
+uv run slidenarrator preview
+uv run slidenarrator sync-dictionary
+```
+
+## アニメーション
+
+アニメーションは解析時に検出して報告します。v1は既存アニメーションを削除・変更せず、音声開始遅延やアニメーション単位の分割も行いません。アニメーションにより音声開始が遅れたり途中で切れたりする可能性があります。同期制御とポインタ操作の自動化はv2以降の対象です。
+
+## 開発・テスト
+
+```sh
+uv run python -m unittest discover -s tests -v
+```
+
+入力資料、生成PPTX、WAV、Work中間生成物はGit管理対象外です。ソース、設定、辞書、テスト、ドキュメント、Copilotスキルは管理対象です。
+
+## ライセンス
+
+SlideNarratorJP本体は[MIT License](LICENSE)で提供します。依存ライブラリ、VOICEVOX、四国めたんの音声ライブラリ、およびmacOS標準の `say`・Samanthaには、本体のMITライセンスとは別の利用条件が適用されます。[VOICEVOXの利用規約](https://voicevox.hiroshiba.jp/term/)、[四国めたん等の音声ライブラリ利用規約](https://zunko.jp/con_ongen_kiyaku.html)、[Appleのソフトウェア使用許諾契約](https://www.apple.com/legal/sla/)を確認してください。依存ライブラリの一覧は[第三者ライセンス情報](THIRD_PARTY_NOTICES.md)を参照してください。
