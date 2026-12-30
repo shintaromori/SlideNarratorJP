@@ -6,9 +6,11 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .core import project_root
+
+ReadingMode = Literal["japanese", "kana"]
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,7 @@ class ProjectConfig:
     discipline_dictionaries: tuple[Path, ...]
     lecture_dictionaries: tuple[Path, ...]
     target_minutes: float
+    reading_mode: ReadingMode = "japanese"
 
 
 def _table(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -88,7 +91,7 @@ def load_project_config(config_path: Path | None = None) -> ProjectConfig:
         raise ValueError("[dictionaries].common must be a path string.")
 
     workflow = _table(raw, "workflow")
-    unknown_workflow = set(workflow) - {"target_minutes"}
+    unknown_workflow = set(workflow) - {"target_minutes", "reading_mode"}
     if unknown_workflow:
         raise ValueError(
             f"Unknown key(s) in [workflow]: {', '.join(sorted(unknown_workflow))}"
@@ -101,6 +104,13 @@ def load_project_config(config_path: Path | None = None) -> ProjectConfig:
         or target_minutes < 0
     ):
         raise ValueError("[workflow].target_minutes must be a finite number >= 0.")
+    configured_mode = workflow.get("reading_mode", "japanese")
+    if configured_mode == "japanese":
+        reading_mode: ReadingMode = "japanese"
+    elif configured_mode == "kana":
+        reading_mode = "kana"
+    else:
+        raise ValueError("[workflow].reading_mode must be 'japanese' or 'kana'.")
 
     return ProjectConfig(
         root=root,
@@ -112,6 +122,7 @@ def load_project_config(config_path: Path | None = None) -> ProjectConfig:
         discipline_dictionaries=_dictionary_paths(root, dictionaries, "discipline"),
         lecture_dictionaries=_dictionary_paths(root, dictionaries, "lecture"),
         target_minutes=float(target_minutes),
+        reading_mode=reading_mode,
     )
 
 

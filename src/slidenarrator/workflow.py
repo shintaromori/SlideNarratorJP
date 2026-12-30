@@ -4,7 +4,7 @@ import json
 import math
 import re
 import shutil
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ from .analysis import (
 )
 from .core import (
     Settings,
+    estimate_japanese_speech_duration,
     estimate_speech_duration,
     load_settings,
     parse_page_selector,
@@ -51,7 +52,13 @@ from .markdown import (
     render_slide_markdown,
     validate_slide_sections,
 )
-from .project import ProjectConfig, load_project_config, resolve_input_file, work_slug
+from .project import (
+    ProjectConfig,
+    ReadingMode,
+    load_project_config,
+    resolve_input_file,
+    work_slug,
+)
 from .tts import (
     MixedSpeechEngine,
     VoicevoxEngine,
@@ -64,6 +71,9 @@ _UNCONVERTED_READING = re.compile(
     r"[一-龯々〆ヵヶA-Za-zＡ-Ｚａ-ｚ0-9０-９"
     r"Α-Ωα-ω=<>≤≥≠±×÷∑∫√∞^_⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]"
 )
+_UNRESOLVED_JAPANESE_NOTATION = re.compile(
+    r"[Α-Ωα-ω=<>≤≥≠±×÷∑∫√∞^_⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]"
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +84,8 @@ class LectureStatus:
     state: dict[str, Any]
     narration: dict[int, SlideSection]
     reading: dict[int, SlideSection]
+    reading_mode: ReadingMode
+    speech_overrides: dict[int, SlideSection]
     settings: Settings
     dictionary: Any
     report: dict[str, Any]
@@ -85,7 +97,9 @@ def _new_state() -> dict[str, Any]:
         "source_slides": {},
         "approved_scripts": {},
         "kana_sources": {},
+        "speech_sources": {},
         "audio": {},
+        "audio_modes": {"japanese": {}, "kana": {}},
         "latest_output": None,
     }
 
@@ -101,6 +115,16 @@ def _load_state(work_dir: Path) -> dict[str, Any]:
     for key in ("source_slides", "approved_scripts", "kana_sources", "audio"):
         if not isinstance(state.get(key), dict):
             raise ValueError(f"Invalid {key!r} data in {path}")
+    state.setdefault("speech_sources", {})
+    if not isinstance(state["speech_sources"], dict):
+        raise ValueError(f"Invalid 'speech_sources' data in {path}")
+    if "audio_modes" not in state:
+        state["audio_modes"] = {"japanese": {}, "kana": dict(state["audio"])}
+    modes = state["audio_modes"]
+    if not isinstance(modes, dict) or any(
+        not isinstance(modes.get(mode), dict) for mode in ("japanese", "kana")
+    ):
+        raise ValueError(f"Invalid 'audio_modes' data in {path}")
     state.setdefault("latest_output", None)
     return state
 
@@ -127,23 +151,46 @@ def _load_analysis(work_dir: Path) -> dict[str, Any]:
 
 
 def _read_sections(
-    work_dir: Path, page_count: int
+    work_dir: Path, page_count: int, *, read_kana: bool = True
 ) -> tuple[dict[int, SlideSection], dict[int, SlideSection]]:
     narration_path = work_dir / "narration.md"
     reading_path = work_dir / "narration_kana.md"
     if not narration_path.is_file():
         raise FileNotFoundError(f"Japanese narration file not found: {narration_path}")
-    if not reading_path.is_file():
-        raise FileNotFoundError(f"Kana narration file not found: {reading_path}")
     narration = parse_slide_markdown(
         narration_path.read_text(encoding="utf-8"), label=str(narration_path)
     )
-    reading = parse_slide_markdown(
-        reading_path.read_text(encoding="utf-8"), label=str(reading_path)
-    )
     validate_slide_sections(narration, page_count, label=str(narration_path))
-    validate_slide_sections(reading, page_count, label=str(reading_path))
+    if read_kana and reading_path.exists():
+        if not reading_path.is_file():
+            raise ValueError(f"Kana narration is not a file: {reading_path}")
+        reading = parse_slide_markdown(
+            reading_path.read_text(encoding="utf-8"), label=str(reading_path)
+        )
+        validate_slide_sections(reading, page_count, label=str(reading_path))
+    else:
+        reading = {
+            page: SlideSection(page, section.title, "")
+            for page, section in narration.items()
+        }
     return narration, reading
+
+
+def _read_speech_overrides(
+    work_dir: Path, page_count: int
+) -> dict[int, SlideSection]:
+    path = work_dir / "narration_speech.md"
+    if not path.exists():
+        return {}
+    if not path.is_file():
+        raise ValueError(f"Speech narration is not a file: {path}")
+    sections = parse_slide_markdown(path.read_text(encoding="utf-8"), label=str(path))
+    extra = sorted(set(sections) - set(range(1, page_count + 1)))
+    if extra:
+        raise ValueError(
+            f"{path} contains out-of-range slides: {', '.join(map(str, extra))}"
+        )
+    return {page: section for page, section in sections.items() if section.body}
 
 
 def _create_markdown_files(
@@ -217,11 +264,19 @@ def analyze_lecture(
 
     analysis["work_directory"] = str(work_dir)
     analysis["narration_markdown"] = "narration.md"
-    analysis["reading_markdown"] = "narration_kana.md"
+    analysis["reading_mode"] = project.reading_mode
+    analysis["reading_markdown"] = (
+        "narration_kana.md" if project.reading_mode == "kana" else "narration.md"
+    )
+    analysis["speech_corrections_markdown"] = "narration_speech.md"
     analysis["target_minutes"] = float(duration_target)
 
     _, seeded_readings = _create_markdown_files(work_dir, analysis)
-    narration, reading = _read_sections(work_dir, analysis["slide_count"])
+    narration, reading = _read_sections(
+        work_dir,
+        analysis["slide_count"],
+        read_kana=project.reading_mode == "kana" or bool(seeded_readings),
+    )
     state = _load_state(work_dir)
     for slide in analysis["slides"]:
         page_key = str(slide["page"])
@@ -286,6 +341,8 @@ def _audio_fingerprint(
     reading_text: str,
     settings: Settings,
     dictionary: Any,
+    reading_mode: ReadingMode,
+    legacy: bool = False,
 ) -> str:
     dictionary_entries = _dictionary_signature(dictionary, reading_text)
     settings_signature = _audio_settings(settings)
@@ -295,19 +352,29 @@ def _audio_fingerprint(
             "voice": settings.english_voice,
             "segment_pause": settings.english_segment_pause,
         }
-    return canonical_hash(
-        {
-            "source_slide": slide["fingerprint"],
-            "japanese_script": sha256_text(japanese_text),
-            "reading_script": dictionary.replace_aliases(reading_text),
-            "dictionary": dictionary_entries,
-            "settings": settings_signature,
-        }
-    )
+    payload = {
+        "source_slide": slide["fingerprint"],
+        "japanese_script": sha256_text(japanese_text),
+        "reading_script": dictionary.replace_aliases(reading_text),
+        "dictionary": dictionary_entries,
+        "settings": settings_signature,
+    }
+    if not legacy:
+        payload["reading_mode"] = reading_mode
+    elif reading_mode != "kana":
+        raise ValueError("Legacy audio fingerprints are only valid for kana mode.")
+    return canonical_hash(payload)
 
 
-def _active_audio_dir(work_dir: Path, input_path: Path) -> Path:
-    return work_dir / "audio" / input_path.stem
+def audio_root_for_mode(work_dir: Path, reading_mode: ReadingMode) -> Path:
+    root = work_dir / "audio"
+    return root / "japanese" if reading_mode == "japanese" else root
+
+
+def _active_audio_dir(
+    work_dir: Path, input_path: Path, reading_mode: ReadingMode
+) -> Path:
+    return audio_root_for_mode(work_dir, reading_mode) / input_path.stem
 
 
 def _pages_from_option(selector: str | None, page_count: int) -> list[int]:
@@ -329,7 +396,24 @@ def get_lecture_status(
     if Path(analysis["input"]["path"]).resolve() != source.resolve():
         raise ValueError(f"Analysis in {work_dir} belongs to a different input PPTX.")
 
-    narration, reading = _read_sections(work_dir, analysis["slide_count"])
+    narration, kana = _read_sections(
+        work_dir,
+        analysis["slide_count"],
+        read_kana=project.reading_mode == "kana",
+    )
+    speech_overrides = (
+        _read_speech_overrides(work_dir, analysis["slide_count"])
+        if project.reading_mode == "japanese"
+        else {}
+    )
+    reading = (
+        {
+            page: speech_overrides.get(page, section)
+            for page, section in narration.items()
+        }
+        if project.reading_mode == "japanese"
+        else kana
+    )
     state = _load_state(work_dir)
     voice_settings = settings or load_settings(project.config_path)
     dictionary = load_dictionary_layers(project)
@@ -349,7 +433,7 @@ def get_lecture_status(
             slide["page"] for slide in analysis["slides"] if slide["animations"]
         ],
     }
-    audio_dir = _active_audio_dir(work_dir, source)
+    audio_dir = _active_audio_dir(work_dir, source, project.reading_mode)
 
     for slide in analysis["slides"]:
         page = slide["page"]
@@ -369,9 +453,13 @@ def get_lecture_status(
         reading_hash = sha256_text(reading_text)
         if not japanese_text:
             report["missing_japanese"].append(page)
-        if not reading_text:
+        if project.reading_mode == "kana" and not reading_text:
             report["missing_reading"].append(page)
-        elif _UNCONVERTED_READING.search(remove_english_segments(reading_text)):
+        elif reading_text and (
+            _UNCONVERTED_READING
+            if project.reading_mode == "kana"
+            else _UNRESOLVED_JAPANESE_NOTATION
+        ).search(remove_english_segments(reading_text)):
             report["reading_review"].append(page)
 
         approval = state["approved_scripts"].get(page_key)
@@ -381,18 +469,35 @@ def get_lecture_status(
             and approval.get("fingerprint") == slide["fingerprint"]
             and approval.get("notes_sha256") == slide["notes_sha256"]
         )
-        review_required = not slide["notes"] or source_changed
+        review_required = (
+            not slide["notes"]
+            or source_changed
+            or (
+                project.reading_mode == "japanese"
+                and japanese_text != slide["notes"].strip()
+            )
+        )
         if japanese_text and review_required and not approval_current:
             report["script_review_required"].append(page)
 
-        kana_source = state["kana_sources"].get(page_key)
-        kana_current = (
-            isinstance(kana_source, dict)
-            and kana_source.get("japanese_sha256") == japanese_hash
-            and kana_source.get("kana_sha256") == reading_hash
-        )
-        if reading_text and not kana_current:
-            report["stale_reading"].append(page)
+        if project.reading_mode == "kana":
+            kana_source = state["kana_sources"].get(page_key)
+            kana_current = (
+                isinstance(kana_source, dict)
+                and kana_source.get("japanese_sha256") == japanese_hash
+                and kana_source.get("kana_sha256") == reading_hash
+            )
+            if reading_text and not kana_current:
+                report["stale_reading"].append(page)
+        elif page in speech_overrides:
+            speech_source = state["speech_sources"].get(page_key)
+            speech_current = (
+                isinstance(speech_source, dict)
+                and speech_source.get("japanese_sha256") == japanese_hash
+                and speech_source.get("speech_sha256") == reading_hash
+            )
+            if not speech_current:
+                report["stale_reading"].append(page)
 
         if not japanese_text or not reading_text:
             continue
@@ -402,14 +507,28 @@ def get_lecture_status(
             reading_text=reading_text,
             settings=voice_settings,
             dictionary=dictionary,
+            reading_mode=project.reading_mode,
         )
         active_path = audio_dir / f"slide_{page:03d}.wav"
-        audio_state = state["audio"].get(page_key)
+        audio_state = state["audio_modes"][project.reading_mode].get(page_key)
+        accepted_fingerprints = {fingerprint}
+        if project.reading_mode == "kana":
+            accepted_fingerprints.add(
+                _audio_fingerprint(
+                    slide=slide,
+                    japanese_text=japanese_text,
+                    reading_text=reading_text,
+                    settings=voice_settings,
+                    dictionary=dictionary,
+                    reading_mode="kana",
+                    legacy=True,
+                )
+            )
         if not active_path.is_file():
             report["missing_audio"].append(page)
         elif (
             isinstance(audio_state, dict)
-            and audio_state.get("fingerprint") == fingerprint
+            and audio_state.get("fingerprint") in accepted_fingerprints
             and audio_state.get("sha256") == sha256_file(active_path)
         ):
             read_wav_duration(active_path)
@@ -417,8 +536,13 @@ def get_lecture_status(
         else:
             report["stale_audio"].append(page)
 
+    estimate = (
+        estimate_japanese_speech_duration
+        if project.reading_mode == "japanese"
+        else estimate_speech_duration
+    )
     duration_estimates = {
-        slide["page"]: estimate_speech_duration(
+        slide["page"]: estimate(
             reading[slide["page"]].body,
             speed=voice_settings.speed,
             sentence_pause=voice_settings.sentence_pause,
@@ -448,6 +572,8 @@ def get_lecture_status(
         state=state,
         narration=narration,
         reading=reading,
+        reading_mode=project.reading_mode,
+        speech_overrides=speech_overrides,
         settings=voice_settings,
         dictionary=dictionary,
         report=report,
@@ -490,7 +616,8 @@ def mark_readings_current(
     *,
     config: ProjectConfig | None = None,
 ) -> list[int]:
-    status = get_lecture_status(input_path, config=config)
+    project = config or load_project_config()
+    status = get_lecture_status(input_path, config=replace(project, reading_mode="kana"))
     if status.report["input_changed_since_analysis"]:
         raise ValueError("Run 'slidenarrator analyze' before marking kana narration current.")
     selected_pages = _pages_from_option(pages, status.analysis["slide_count"])
@@ -510,14 +637,46 @@ def mark_readings_current(
     return selected_pages
 
 
+def mark_speech_current(
+    pages: str,
+    input_path: Path | None = None,
+    *,
+    config: ProjectConfig | None = None,
+) -> list[int]:
+    project = config or load_project_config()
+    status = get_lecture_status(
+        input_path, config=replace(project, reading_mode="japanese")
+    )
+    if status.report["input_changed_since_analysis"]:
+        raise ValueError("Run 'slidenarrator analyze' before marking speech current.")
+    selected_pages = _pages_from_option(pages, status.analysis["slide_count"])
+    for page in selected_pages:
+        japanese_text = status.narration[page].body
+        override = status.speech_overrides.get(page)
+        if not japanese_text or override is None:
+            raise ValueError(
+                f"Slide {page} must have Japanese narration and a speech correction."
+            )
+        status.state["speech_sources"][str(page)] = {
+            "japanese_sha256": sha256_text(japanese_text),
+            "speech_sha256": sha256_text(override.body),
+            "marked_at": datetime.now(timezone.utc).isoformat(),
+        }
+    _save_state(status.work_dir, status.state)
+    return selected_pages
+
+
 def _preflight_pages(status: LectureStatus, pages: list[int]) -> None:
     blockers: list[str] = []
-    for label, key in (
+    checks = [
         ("Japanese narration missing", "missing_japanese"),
         ("teacher review required", "script_review_required"),
-        ("kana narration missing", "missing_reading"),
-        ("kana narration out of date", "stale_reading"),
-    ):
+        ("reading narration missing", "missing_reading"),
+        ("reading narration out of date", "stale_reading"),
+    ]
+    if status.reading_mode == "japanese":
+        checks.append(("speech notation requires correction", "reading_review"))
+    for label, key in checks:
         affected = sorted(set(pages) & set(status.report[key]))
         if affected:
             blockers.append(f"{label}: {', '.join(map(str, affected))}")
@@ -559,6 +718,7 @@ def _write_generation_snapshot(
                     for entry in status.dictionary.entries
                 ]
             ),
+            "reading_mode": status.reading_mode,
             "target_minutes": status.analysis.get("target_minutes", 0),
         },
     )
@@ -566,11 +726,13 @@ def _write_generation_snapshot(
 
 def _write_generation_manifest(status: LectureStatus, *, reused: dict[int, bool]) -> None:
     slides: dict[str, Any] = {}
-    audio_dir = _active_audio_dir(status.work_dir, status.input_path)
+    audio_dir = _active_audio_dir(
+        status.work_dir, status.input_path, status.reading_mode
+    )
     for slide in status.analysis["slides"]:
         page = slide["page"]
         page_key = str(page)
-        audio_state = status.state["audio"].get(page_key)
+        audio_state = status.state["audio_modes"][status.reading_mode].get(page_key)
         audio_path = audio_dir / f"slide_{page:03d}.wav"
         if not isinstance(audio_state, dict) or not audio_path.is_file():
             slides[page_key] = {"status": "pending"}
@@ -601,6 +763,7 @@ def _write_generation_manifest(status: LectureStatus, *, reused: dict[int, bool]
             "work_directory": str(status.work_dir),
             "output": status.state.get("latest_output"),
             "settings": asdict(status.settings),
+            "reading_mode": status.reading_mode,
             "slides": slides,
         },
     )
@@ -618,15 +781,14 @@ def synthesize_audio(
     selected_pages = _pages_from_option(pages, status.analysis["slide_count"])
     _preflight_pages(status, selected_pages)
     _write_generation_snapshot(status, project)
+    audio_records = status.state["audio_modes"][status.reading_mode]
 
     if all(page in status.report["current_audio"] for page in selected_pages):
         reused = {
             page: {
-                "duration_seconds": status.state["audio"][str(page)][
-                    "duration_seconds"
-                ],
-                "sha256": status.state["audio"][str(page)]["sha256"],
-                "fingerprint": status.state["audio"][str(page)]["fingerprint"],
+                "duration_seconds": audio_records[str(page)]["duration_seconds"],
+                "sha256": audio_records[str(page)]["sha256"],
+                "fingerprint": audio_records[str(page)]["fingerprint"],
                 "reused": True,
             }
             for page in selected_pages
@@ -662,13 +824,27 @@ def synthesize_audio(
             f"{skipped} without accent_type skipped"
         )
 
-        audio_dir = _active_audio_dir(status.work_dir, status.input_path)
+        audio_dir = _active_audio_dir(
+            status.work_dir, status.input_path, status.reading_mode
+        )
         audio_dir.mkdir(parents=True, exist_ok=True)
         version_root = status.work_dir / "audio" / "versions"
         reused: dict[int, bool] = {}
         generated: dict[str, Any] = {}
         mixed_engine: MixedSpeechEngine | None = None
         for page in selected_pages:
+            page_key = str(page)
+            if page in status.report["current_audio"]:
+                record = audio_records[page_key]
+                reused[page] = True
+                generated[page_key] = {
+                    "duration_seconds": record["duration_seconds"],
+                    "sha256": record["sha256"],
+                    "fingerprint": record["fingerprint"],
+                    "reused": True,
+                }
+                print(f"Slide {page:03d}: {record['duration_seconds']:.1f}s (reused)")
+                continue
             slide = status.analysis["slides"][page - 1]
             japanese_text = status.narration[page].body
             reading_text = status.reading[page].body
@@ -678,13 +854,41 @@ def synthesize_audio(
                 reading_text=reading_text,
                 settings=status.settings,
                 dictionary=status.dictionary,
+                reading_mode=status.reading_mode,
             )
             version_path = (
                 version_root
                 / f"slide_{page:03d}"
                 / f"{fingerprint}.wav"
             )
+            if status.reading_mode == "kana" and not version_path.is_file():
+                legacy_fingerprint = _audio_fingerprint(
+                    slide=slide,
+                    japanese_text=japanese_text,
+                    reading_text=reading_text,
+                    settings=status.settings,
+                    dictionary=status.dictionary,
+                    reading_mode="kana",
+                    legacy=True,
+                )
+                legacy_path = version_root / f"slide_{page:03d}" / f"{legacy_fingerprint}.wav"
+                previous = audio_records.get(page_key)
+                if (
+                    legacy_path.is_file()
+                    and isinstance(previous, dict)
+                    and previous.get("fingerprint") == legacy_fingerprint
+                    and previous.get("sha256") == sha256_file(legacy_path)
+                ):
+                    fingerprint = legacy_fingerprint
+                    version_path = legacy_path
             if version_path.is_file():
+                previous = audio_records.get(page_key)
+                if (
+                    isinstance(previous, dict)
+                    and previous.get("fingerprint") == fingerprint
+                    and previous.get("sha256") != sha256_file(version_path)
+                ):
+                    raise ValueError(f"Cached WAV is corrupt on slide {page}.")
                 duration = read_wav_duration(version_path)
                 reused[page] = True
             else:
@@ -706,17 +910,20 @@ def synthesize_audio(
             active_path = audio_dir / f"slide_{page:03d}.wav"
             shutil.copyfile(version_path, active_path)
             audio_hash = sha256_file(active_path)
-            status.state["audio"][str(page)] = {
+            record = {
                 "fingerprint": fingerprint,
                 "sha256": audio_hash,
                 "duration_seconds": duration,
                 "version_path": str(version_path.relative_to(status.work_dir)),
+                "reading_mode": status.reading_mode,
                 "generated_at": datetime.now(timezone.utc).isoformat(),
             }
+            audio_records[page_key] = record
+            status.state["audio"][page_key] = record
             if page not in status.report["current_audio"]:
                 status.state["latest_output"] = None
             _save_state(status.work_dir, status.state)
-            generated[str(page)] = {
+            generated[page_key] = {
                 "duration_seconds": duration,
                 "sha256": audio_hash,
                 "fingerprint": fingerprint,
@@ -995,7 +1202,9 @@ def embed_lecture(
         status.narration,
     )
     destination = _output_path(project, status.input_path, output_path)
-    audio_dir = _active_audio_dir(status.work_dir, status.input_path)
+    audio_dir = _active_audio_dir(
+        status.work_dir, status.input_path, status.reading_mode
+    )
     snapshot_path = status.work_dir / "generation_config.json"
     snapshot = (
         json.loads(snapshot_path.read_text(encoding="utf-8"))

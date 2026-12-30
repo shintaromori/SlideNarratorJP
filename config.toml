@@ -28,3 +28,4 @@ lecture = []
 
 [workflow]
 target_minutes = 0
+reading_mode = "japanese"

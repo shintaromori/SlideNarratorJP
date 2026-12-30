@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import wave
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -16,13 +17,15 @@ from pptx import Presentation
 
 from slidenarrator.core import Settings
 from slidenarrator.markdown import parse_slide_markdown, render_slide_markdown
-from slidenarrator.project import ProjectConfig, work_slug
+from slidenarrator.project import ProjectConfig, load_project_config, work_slug
 from slidenarrator.workflow import (
+    _audio_fingerprint,
     analyze_lecture,
     approve_scripts,
     embed_lecture,
     get_lecture_status,
     mark_readings_current,
+    mark_speech_current,
     synthesize_audio,
 )
 
@@ -90,6 +93,7 @@ lecture = []
 
 [workflow]
 target_minutes = 0
+reading_mode = "kana"
 """.strip()
             + "\n",
             encoding="utf-8",
@@ -104,6 +108,7 @@ target_minutes = 0
             discipline_dictionaries=(),
             lecture_dictionaries=(),
             target_minutes=0.0,
+            reading_mode="kana",
         )
 
     def tearDown(self) -> None:
@@ -112,6 +117,20 @@ target_minutes = 0
     def _analyze(self, pptx: Path) -> Path:
         work_dir, _ = analyze_lecture(pptx, config=self.project)
         return work_dir
+
+    def _voice_engine(self) -> tuple[MagicMock, MagicMock]:
+        factory = MagicMock()
+        engine = factory.return_value.__enter__.return_value
+        engine.validate_style.return_value = ("四国めたん", "ノーマル")
+        engine.sync_pronunciations.return_value = (4, 0, 0)
+
+        def fake_render(text: str, output_path: Path) -> float:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(_wav_bytes(0.5))
+            return 0.5
+
+        engine.synthesize_slide.side_effect = fake_render
+        return factory, engine
 
     def test_analysis_extracts_slide_content_without_pdf_renderer(self) -> None:
         pptx = self.input_dir / "lecture.pptx"
@@ -416,6 +435,278 @@ with patch("shutil.which", side_effect=AssertionError("Unexpected renderer looku
             Presentation(pptx).slides[0].notes_slide.notes_text_frame.text.strip(),
             "一枚目の台本。",
         )
+
+    def test_japanese_mode_uses_approved_text_without_kana_file(self) -> None:
+        project = replace(self.project, reading_mode="japanese")
+        pptx = _make_presentation(
+            self.input_dir / "japanese.pptx", ["日本語の文章を読みます。"]
+        )
+        work_dir, analysis = analyze_lecture(pptx, config=project)
+        self.assertEqual(analysis["reading_mode"], "japanese")
+        self.assertEqual(analysis["reading_markdown"], "narration.md")
+        self.assertEqual(analysis["speech_corrections_markdown"], "narration_speech.md")
+        approve_scripts("1", pptx, config=project)
+        (work_dir / "narration_kana.md").unlink()
+        source_hash = hashlib.sha256(pptx.read_bytes()).hexdigest()
+        narration = (work_dir / "narration.md").read_text(encoding="utf-8")
+
+        status = get_lecture_status(pptx, config=project)
+        self.assertEqual(status.reading[1].body, "日本語の文章を読みます。")
+        self.assertEqual(status.report["missing_reading"], [])
+        self.assertGreater(status.report["estimated_duration_seconds"]["minimum"], 0)
+
+        factory, engine = self._voice_engine()
+        with patch("slidenarrator.workflow.VoicevoxEngine", factory):
+            result = synthesize_audio(pptx, config=project)
+
+        self.assertFalse(result["generated"]["1"]["reused"])
+        self.assertEqual(engine.synthesize_slide.call_args.args[0], "日本語の文章を読みます。")
+        self.assertTrue(
+            (work_dir / "audio" / "japanese" / pptx.stem / "slide_001.wav").is_file()
+        )
+        self.assertEqual((work_dir / "narration.md").read_text(encoding="utf-8"), narration)
+        self.assertEqual(hashlib.sha256(pptx.read_bytes()).hexdigest(), source_hash)
+
+    def test_speech_corrections_are_current_and_notes_remain_japanese(self) -> None:
+        project = replace(self.project, reading_mode="japanese")
+        pptx = _make_presentation(
+            self.input_dir / "corrections.pptx",
+            ["集計行を確認します。", "二枚目の説明です。"],
+        )
+        work_dir, _ = analyze_lecture(pptx, config=project)
+        approve_scripts("1-2", pptx, config=project)
+        narration_path = work_dir / "narration.md"
+        original_narration = narration_path.read_text(encoding="utf-8")
+        (work_dir / "narration_speech.md").write_text(
+            render_slide_markdown(
+                "corrections", [(1, "Slide 1 content", "しゅうけいぎょうを確認します。")]
+            ),
+            encoding="utf-8",
+        )
+
+        self.assertEqual(get_lecture_status(pptx, config=project).report["stale_reading"], [1])
+        with self.assertRaisesRegex(ValueError, "reading narration out of date: 1"):
+            synthesize_audio(pptx, pages="1", config=project)
+        mark_speech_current("1", pptx, config=project)
+        status = get_lecture_status(pptx, config=project)
+        self.assertEqual(status.reading[1].body, "しゅうけいぎょうを確認します。")
+        self.assertEqual(status.reading[2].body, "二枚目の説明です。")
+        self.assertEqual(status.report["stale_reading"], [])
+
+        settings = Settings(sentence_pause=0, paragraph_pause=0, slide_pause=0.25)
+        factory, engine = self._voice_engine()
+        with patch("slidenarrator.workflow.VoicevoxEngine", factory):
+            synthesize_audio(pptx, config=project, settings=settings)
+            embedded = embed_lecture(pptx, config=project, settings=settings)
+        self.assertEqual(
+            [call.args[0] for call in engine.synthesize_slide.call_args_list],
+            ["しゅうけいぎょうを確認します。", "二枚目の説明です。"],
+        )
+        self.assertEqual(
+            Presentation(embedded["output"]).slides[0].notes_slide.notes_text_frame.text,
+            "集計行を確認します。",
+        )
+        self.assertEqual(narration_path.read_text(encoding="utf-8"), original_narration)
+
+        narration_path.write_text(
+            original_narration.replace("集計行を確認します。", "集計行を再確認します。"),
+            encoding="utf-8",
+        )
+        changed = get_lecture_status(pptx, config=project).report
+        self.assertEqual(changed["stale_reading"], [1])
+        self.assertEqual(changed["script_review_required"], [1])
+
+    def test_mode_cache_preserves_and_reuses_v1_kana_audio(self) -> None:
+        pptx = _make_presentation(self.input_dir / "modes.pptx", ["おなじです。"])
+        work_dir = self._analyze(pptx)
+        settings = Settings(sentence_pause=0, paragraph_pause=0)
+        factory, engine = self._voice_engine()
+        with patch("slidenarrator.workflow.VoicevoxEngine", factory):
+            synthesize_audio(pptx, config=self.project, settings=settings)
+        kana_path = work_dir / "audio" / pptx.stem / "slide_001.wav"
+        old_bytes = kana_path.read_bytes()
+
+        status = get_lecture_status(pptx, config=self.project, settings=settings)
+        legacy_fingerprint = _audio_fingerprint(
+            slide=status.analysis["slides"][0],
+            japanese_text=status.narration[1].body,
+            reading_text=status.reading[1].body,
+            settings=settings,
+            dictionary=status.dictionary,
+            reading_mode="kana",
+            legacy=True,
+        )
+        state_path = work_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        legacy_path = work_dir / "audio" / "versions" / "slide_001" / f"{legacy_fingerprint}.wav"
+        legacy_path.write_bytes(old_bytes)
+        state["audio"]["1"]["fingerprint"] = legacy_fingerprint
+        state["audio"]["1"]["version_path"] = str(legacy_path.relative_to(work_dir))
+        state["audio"]["1"].pop("reading_mode")
+        state.pop("audio_modes")
+        state.pop("speech_sources")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        with patch(
+            "slidenarrator.workflow.VoicevoxEngine",
+            side_effect=AssertionError("Legacy WAV should be reused"),
+        ):
+            legacy = synthesize_audio(pptx, config=self.project, settings=settings)
+        self.assertTrue(legacy["generated"]["1"]["reused"])
+
+        japanese_project = replace(self.project, reading_mode="japanese")
+        with patch("slidenarrator.workflow.VoicevoxEngine", factory):
+            japanese = synthesize_audio(pptx, config=japanese_project, settings=settings)
+        self.assertFalse(japanese["generated"]["1"]["reused"])
+        self.assertNotEqual(
+            japanese["generated"]["1"]["fingerprint"], legacy_fingerprint
+        )
+        self.assertEqual(kana_path.read_bytes(), old_bytes)
+        self.assertTrue(
+            (work_dir / "audio" / "japanese" / pptx.stem / "slide_001.wav").is_file()
+        )
+        with patch(
+            "slidenarrator.workflow.VoicevoxEngine",
+            side_effect=AssertionError("Both mode caches should be reused"),
+        ):
+            self.assertTrue(
+                synthesize_audio(pptx, config=self.project, settings=settings)
+                ["generated"]["1"]["reused"]
+            )
+            self.assertTrue(
+                synthesize_audio(pptx, config=japanese_project, settings=settings)
+                ["generated"]["1"]["reused"]
+            )
+
+    def test_japanese_notation_requires_a_reading_correction(self) -> None:
+        project = replace(self.project, reading_mode="japanese")
+        pptx = _make_presentation(self.input_dir / "formula.pptx", ["U_n = 1です。"])
+        work_dir, _ = analyze_lecture(pptx, config=project)
+        self.assertEqual(get_lecture_status(pptx, config=project).report["reading_review"], [1])
+        with self.assertRaisesRegex(ValueError, "speech notation requires correction: 1"):
+            synthesize_audio(pptx, pages="1", config=project)
+        (work_dir / "narration_speech.md").write_text(
+            render_slide_markdown("formula", [(1, "Slide 1", "ゆーえぬは1です。")]),
+            encoding="utf-8",
+        )
+        mark_speech_current("1", pptx, config=project)
+        self.assertEqual(get_lecture_status(pptx, config=project).report["reading_review"], [])
+
+    def test_japanese_mode_keeps_english_sentence_routing(self) -> None:
+        project = replace(self.project, reading_mode="japanese")
+        text = "問いは「Can machines think?」です。"
+        pptx = _make_presentation(self.input_dir / "english.pptx", [text])
+        self._analyze(pptx)
+        factory, _ = self._voice_engine()
+        mixed = MagicMock()
+
+        def fake_mixed(value: str, output_path: Path) -> float:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(_wav_bytes(0.5))
+            return 0.5
+
+        mixed.synthesize_slide.side_effect = fake_mixed
+        with (
+            patch("slidenarrator.workflow.VoicevoxEngine", factory),
+            patch("slidenarrator.workflow.create_english_engine") as english,
+            patch("slidenarrator.workflow.MixedSpeechEngine", return_value=mixed),
+        ):
+            synthesize_audio(pptx, config=project)
+        english.assert_called_once()
+        self.assertEqual(mixed.synthesize_slide.call_args.args[0], text)
+
+    def test_japanese_mode_regenerates_only_the_changed_page(self) -> None:
+        project = replace(self.project, reading_mode="japanese")
+        pptx = _make_presentation(
+            self.input_dir / "japanese-partial.pptx", ["最初の説明。", "次の説明。"]
+        )
+        work_dir, _ = analyze_lecture(pptx, config=project)
+        approve_scripts("1-2", pptx, config=project)
+        settings = Settings(sentence_pause=0, paragraph_pause=0)
+        factory, engine = self._voice_engine()
+        with patch("slidenarrator.workflow.VoicevoxEngine", factory):
+            synthesize_audio(pptx, config=project, settings=settings)
+            audio_dir = work_dir / "audio" / "japanese" / pptx.stem
+            untouched = (audio_dir / "slide_002.wav").read_bytes()
+            narration_path = work_dir / "narration.md"
+            original = narration_path.read_text(encoding="utf-8")
+            narration_path.write_text(
+                original.replace("最初の説明。", "最初の説明を変更。"),
+                encoding="utf-8",
+            )
+            approve_scripts("1", pptx, config=project)
+            engine.synthesize_slide.reset_mock()
+            result = synthesize_audio(pptx, config=project, settings=settings)
+
+        self.assertFalse(result["generated"]["1"]["reused"])
+        self.assertTrue(result["generated"]["2"]["reused"])
+        self.assertEqual(engine.synthesize_slide.call_count, 1)
+        self.assertEqual(engine.synthesize_slide.call_args.args[0], "最初の説明を変更。")
+        self.assertEqual((audio_dir / "slide_002.wav").read_bytes(), untouched)
+        self.assertEqual(len(list((work_dir / "audio" / "versions" / "slide_001").glob("*.wav"))), 2)
+
+    def test_japanese_mode_requires_approval_when_source_notes_are_revised(self) -> None:
+        project = replace(self.project, reading_mode="japanese")
+        pptx = _make_presentation(self.input_dir / "review.pptx", ["元のノートです。"])
+        work_dir, _ = analyze_lecture(pptx, config=project)
+        self.assertEqual(
+            get_lecture_status(pptx, config=project).report["script_review_required"], []
+        )
+        narration = work_dir / "narration.md"
+        narration.write_text(
+            narration.read_text(encoding="utf-8").replace(
+                "元のノートです。", "修正した講義台本です。"
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            get_lecture_status(pptx, config=project).report["script_review_required"], [1]
+        )
+        with self.assertRaisesRegex(ValueError, "teacher review required: 1"):
+            synthesize_audio(pptx, config=project)
+        approve_scripts("1", pptx, config=project)
+        self.assertEqual(
+            get_lecture_status(pptx, config=project).report["script_review_required"], []
+        )
+
+    def test_cli_can_select_standard_or_legacy_mode(self) -> None:
+        pptx = _make_presentation(self.input_dir / "cli-modes.pptx", ["日本語の文章です。"])
+        self._analyze(pptx)
+        for mode, expected_missing in (("japanese", False), ("kana", True)):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "slidenarrator",
+                    "status",
+                    "--config",
+                    str(self.config_path),
+                    "--pptx",
+                    str(pptx),
+                    "--reading-mode",
+                    mode,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"Reading mode: {mode}", result.stdout)
+            self.assertEqual("Kana narration missing: 1" in result.stdout, expected_missing)
+
+    def test_reading_mode_defaults_to_japanese_and_rejects_invalid_values(self) -> None:
+        self.assertEqual(load_project_config(self.config_path).reading_mode, "kana")
+        original = self.config_path.read_text(encoding="utf-8")
+        self.config_path.write_text(
+            original.replace('reading_mode = "kana"\n', ""), encoding="utf-8"
+        )
+        self.assertEqual(load_project_config(self.config_path).reading_mode, "japanese")
+        self.config_path.write_text(
+            original.replace('reading_mode = "kana"', 'reading_mode = "unknown"'),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "reading_mode"):
+            load_project_config(self.config_path)
 
 
 if __name__ == "__main__":

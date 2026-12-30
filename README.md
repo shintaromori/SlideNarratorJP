@@ -1,16 +1,17 @@
 # SlideNarratorJP
 
-SlideNarratorJP v1.0.0 は、PowerPoint講義資料から日本語の音声付きオンデマンド教材を生成するPython/uvプロジェクトです。GitHub CopilotなどのAIエージェントと連携して講義台本を作成・精査し、教員が確認・修正した `narration.md` を正本として扱います。Pythonパッケージ名とCLIコマンドは `slidenarrator` です。
+SlideNarratorJPは、PowerPoint講義資料から日本語の音声付きオンデマンド教材を生成するPython/uvプロジェクトです。GitHub CopilotなどのAIエージェントと連携して講義台本を作成・精査し、教員が確認・修正した `narration.md` を正本として扱います。Pythonパッケージ名とCLIコマンドは `slidenarrator` です。現在の開発版にはv1.1.0第1段階の変更が含まれますが、v1.1.0は未リリースです。
 
-**v1.0.0はmacOS専用です。** Windows・Linuxへの対応は将来の開発課題であり、今回はサポートしません。
+**現段階はmacOS専用です。** Windows対応は今後の課題であり、まだサポートしません。Linux対応はv1.1.0の対象外です。
 
-**English:** SlideNarratorJP creates narrated PowerPoint lectures with Copilot-assisted scripts. It uses VOICEVOX for Japanese and macOS `say` for selected English passages. Version 1.0.0 supports macOS only; Windows and Linux are future work.
+**English:** SlideNarratorJP creates narrated PowerPoint lectures with Copilot-assisted scripts. The unreleased v1.1.0 development version uses VOICEVOX for Japanese and macOS `say` for English passages. Currently only macOS is supported.
 
 ## 特徴
 
 - PPTXからスライドのテキスト、座標、埋め込み画像、GIF、既存ノートなどを抽出します。
 - 既存ノートを尊重し、不足する台本はCopilotが作成して教員が確認します。
 - 日本語はVOICEVOX、指定した英文はmacOS標準の `say` を使い、1スライドにつき1 WAVを生成します。
+- 標準では漢字かな交じりの日本語台本を一文ずつ合成し、必要な読みだけ補正します。全文のひらがな変換は不要です。
 - 発音辞書とページ単位の音声キャッシュを利用し、確定した日本語台本を出力PPTXの発表者ノートに保存します。
 - 入力PPTXを変更せず、音声の実測時間に基づいて自動ページ送りを設定します。
 
@@ -38,7 +39,7 @@ curl http://127.0.0.1:50021/version
 
 ## Copilot Skill
 
-このプロジェクトをVS Codeで開くと、[`.github/skills/slidenarrator/SKILL.md`](.github/skills/slidenarrator/SKILL.md) と[正式仕様書](docs/SlideNarrator_v1.0.0_SPEC.md)をCopilotの講義制作に利用できます。Copilot Chatで `/slidenarrator` を実行するか、講義教材の生成を自然言語で依頼してください。
+このプロジェクトをVS Codeで開くと、[`.github/skills/slidenarrator/SKILL.md`](.github/skills/slidenarrator/SKILL.md) と[v1.1.0正式仕様書](docs/SlideNarrator_v1.1.0_SPEC.md)をCopilotの講義制作に利用できます。Copilot Chatで `/slidenarrator` を実行するか、講義教材の生成を自然言語で依頼してください。
 
 ## 基本の使い方
 
@@ -61,7 +62,7 @@ uv run slidenarrator analyze
 uv run slidenarrator status
 ```
 
-`analyze` はスライド解析結果、埋め込み画像、台本Markdownの初期ファイルを `Work/` に作成します。PPTXの発表者ノートがある場合、初回に `narration.md` へスライドごとに抽出します。既存の `narration.md` と `narration_kana.md` は再実行時に上書きしません。
+`analyze` はスライド解析結果、埋め込み画像、台本Markdownの初期ファイルを `Work/` に作成します。PPTXの発表者ノートがある場合、初回に `narration.md` へスライドごとに抽出します。既存の台本や補正稿は再実行時に上書きしません。互換性のため `narration_kana.md` の初期ファイルも作成しますが、標準方式では不要です。
 
 講義時間の目安は必要に応じて指定します。内容を不自然に引き延ばす指示にはなりません。
 
@@ -86,18 +87,21 @@ uv run slidenarrator analyze --target-minutes 20
 ```
 
 - `narration.md` は日本語台本の正本です。既存ノートから抽出した台本もこのファイルで管理します。Copilotは確認済みの文章を勝手に書き換えません。
-- 台本がないページだけCopilotが日本語台本を作成します。教員の確認前に、そのページの音声生成へ進みません。
-- `narration_kana.md` は読み上げ用台本です。Copilotが内容を理解した上で変換し、教員による確認は必須ではありません。
-- 英語音声の対象にする英文は`narration_kana.md`でも英語の綴りを保ちます。英語の人名・専門用語・略語・製品名は日本語で一般的な読みに変換し、VOICEVOXと発音辞書を利用します。
+- 不足するページはCopilotが台本を作成・精査し、教員確認後に生成します。適切な既存ノートをそのまま利用する場合を除き、新規・修正台本は承認を記録します。
+- 標準の `japanese` 方式では `narration.md` の漢字かな交じり文をそのまま使い、VOICEVOXの読みとアクセントの自動推定を優先します。不要な単語間スペースは挿入しません。
+- 誤読する人名・専門用語・数値・数式などは、発音辞書か任意の `narration_speech.md` で必要箇所だけ補正します。正本の意味、条件、数値、式、順序は変えません。
+- `narration_speech.md` には補正対象ページの**読み上げ文全体**を記述します。記載しないページには正本が使われます。補正稿と正本の対応を確認し、対象ページを `mark-speech-current` で記録します。どちらかを変更した場合は再確認・再記録が必要です。
+- `narration_kana.md` は従来方式の読み上げ台本です。`--reading-mode kana` または `[workflow] reading_mode = "kana"` で引き続き利用でき、`mark-kana-current` も従来どおり使えます。
+- 英文音声が必要な文章は英語の綴りを保ちます。連続する2語以上の英字は英文候補として自動検出されるため、製品名などが誤判定された場合は日本語読みを補正稿または辞書に指定します。
 - スライド見出し以外の本文は読み上げる文章として記述し、装飾記法や箇条書き記号は使わず、段落は空行で区切ります。
 - 既存のひらがなノートは初回解析時に読み上げ台本へ取り込みます。
-- 日本語台本を変更したページだけ、読み上げ台本とWAVが古い状態として検出されます。Copilotは対象ページのみ更新します。
+- `status` は一部の数式記号など補正が必要な表記を示し、未補正のページは生成を停止します。自動検出は網羅的ではないため、数値や専門用語を含めて読みを確認してください。
 
 必要なら確認状態をCLIから記録できます。
 
 ```sh
 uv run slidenarrator approve-scripts --pages 3,5
-uv run slidenarrator mark-kana-current --pages 3,5
+uv run slidenarrator mark-speech-current --pages 5  # 任意の補正稿を使う場合
 ```
 
 ## 音声生成・埋め込み
@@ -115,7 +119,9 @@ uv run slidenarrator embed
 uv run slidenarrator play --list
 ```
 
-音声は `Work/<講義>/audio/<PPTX名>/` にページごとに保存されます。同じ入力・台本・辞書・音声設定の生成物は再利用し、変更されたページだけを再生成します。過去のWAVバージョンも `Work/<講義>/audio/versions/` に保持します。Workの中間生成物を自動削除するCLIはありません。
+標準方式の音声は `Work/<講義>/audio/japanese/<PPTX名>/`、従来方式は `Work/<講義>/audio/<PPTX名>/` にページごとに保存されます。同じ入力・台本・辞書・音声設定・読み上げ方式の生成物は再利用し、変更されたページだけを再生成します。v1.0.0のキャッシュは従来方式で利用でき、新方式とは混同しません。過去のWAVバージョンも `Work/<講義>/audio/versions/` に保持します。Workの中間生成物を自動削除するCLIはありません。
+
+従来方式をコマンドごとに指定する場合、`status`、`synthesize`、`embed`、`play` のそれぞれに `--reading-mode kana` を付けます。標準方式の時間概算は漢字や数値の読み方によって大きく変わるため、上限や最終的な再生時間はWAVの実測値で確認します。
 
 埋め込み時は、確認済みの日本語台本を出力PPTXの発表者ノートへ設定します。元PPTXは変更せず、Outputに存在するファイルも上書きしません。スライドショーの「タイミングを使用」と「ナレーションの再生」を有効にし、音声終了後のページ送り時間はWAVの実再生時間と `slide_pause` の合計にします。既存の `p:transition` は `mc:AlternateContent` のChoice/Fallbackを含めて更新し、クリックによるページ送りも有効にします。
 
@@ -145,7 +151,7 @@ lecture = ["dictionaries/lectures/statistics-lecture-12.json"]
 
 `accent_type: null` の項目は警告してスキップしますが、教材生成を停止しません。未登録の専門用語・人名はCopilotが初期値を提案します。教員から修正指示があった場合は該当項目を更新して `confirmed` にします。VOICEVOX辞書との不一致は上書きせず、明示的な確認を求めます。
 
-新しい読みを登録するには、共通辞書などの `entries` に項目を追加します。表層形と読みはカタカナ、別名は読み上げ台本で使用する表記を指定し、初期アクセントは `provisional` とします。読みとアクセントを確認した項目は `confirmed` に変更します。
+新しい読みを登録するには、共通辞書などの `entries` に項目を追加します。表層形と読みはカタカナ、別名は漢字かな交じり文を含む読み上げ台本で使用する表記を指定し、初期アクセントは `provisional` とします。読みとアクセントを確認した項目は `confirmed` に変更します。
 
 ```json
 {
@@ -163,7 +169,7 @@ lecture = ["dictionaries/lectures/statistics-lecture-12.json"]
 
 既存項目の読みやアクセントを修正する場合は該当項目を編集し、ほかの確認済み項目を維持します。辞書の変更後は `uv run slidenarrator sync-dictionary` でVOICEVOXに反映します。同じ表層形に異なる設定がVOICEVOX側ですでに登録されている場合は同期が停止するため、対象項目をVOICEVOX側で確認・修正してから再同期してください。
 
-複合語を複数のアクセント句として登録する場合は、親項目の読みを各句の連結にし、`accent_phrases` に句ごとのsurface・読み・accent_typeを指定します。読み上げ台本では句間にスペースを入れ、VOICEVOXユーザー辞書には各句を個別登録します。
+複合語を複数のアクセント句として登録する場合は、親項目の読みを各句の連結にし、`accent_phrases` に句ごとのsurface・読み・accent_typeを指定します。必要な句間の区切りは辞書による置換で保持し、VOICEVOXユーザー辞書には各句を個別登録します。通常の日本語文に不要なスペースは入れません。
 
 ```json
 {

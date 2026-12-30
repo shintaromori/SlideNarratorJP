@@ -98,6 +98,18 @@ class MixedSpeechTests(TestCase):
             [("Can machines think?", AudioFormat(1, 2, 24000))],
         )
 
+    def test_keeps_numeric_and_single_term_segments_around_english(self) -> None:
+        segments = split_speech_segments("2026「Can machines think?」AI")
+
+        self.assertEqual(
+            [(segment.language, segment.text) for segment in segments],
+            [
+                ("japanese", "2026"),
+                ("english", "Can machines think?"),
+                ("japanese", "AI"),
+            ],
+        )
+
     def test_loads_english_tts_settings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / "config.toml"

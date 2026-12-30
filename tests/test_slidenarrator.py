@@ -15,6 +15,7 @@ from pptx import Presentation
 from slidenarrator.analysis import analyze_presentation
 from slidenarrator.core import (
     Settings,
+    estimate_japanese_speech_duration,
     estimate_speech_duration,
     parse_page_selector,
     read_wav_duration,
@@ -112,6 +113,16 @@ class PageAndPauseTests(unittest.TestCase):
             ),
             (0.0, 0.0),
         )
+
+    def test_japanese_duration_estimate_includes_kanji_and_numbers(self) -> None:
+        fastest, slowest = estimate_japanese_speech_duration(
+            "総数人口は1,142人です。",
+            speed=1.0,
+            sentence_pause=0.5,
+            paragraph_pause=1.2,
+        )
+        self.assertGreater(fastest, 0.5)
+        self.assertGreater(slowest, fastest)
 
 
 class AudioGenerationTests(unittest.TestCase):

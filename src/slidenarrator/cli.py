@@ -27,9 +27,11 @@ from .pronunciation import generate_pronunciation_previews, sync_pronunciation_d
 from .workflow import (
     analyze_lecture,
     approve_scripts,
+    audio_root_for_mode,
     embed_lecture,
     get_lecture_status,
     mark_readings_current,
+    mark_speech_current,
     synthesize_audio,
     LectureStatus,
 )
@@ -43,6 +45,14 @@ def _add_project_arguments(parser: argparse.ArgumentParser) -> None:
         help="Project TOML configuration",
     )
     parser.add_argument("--pptx", type=Path, help="Input PPTX (default: sole file in Input/)")
+
+
+def _add_reading_mode_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--reading-mode",
+        choices=("japanese", "kana"),
+        help="Override the configured narration mode",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -62,6 +72,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     status = subparsers.add_parser("status", help="Show script, audio, and build status")
     _add_project_arguments(status)
+    _add_reading_mode_argument(status)
 
     approve = subparsers.add_parser(
         "approve-scripts", help="Record teacher approval of Japanese narration pages"
@@ -75,10 +86,18 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_project_arguments(mark_kana)
     mark_kana.add_argument("--pages", required=True, help="Pages, e.g. 2,4-6")
 
+    mark_speech = subparsers.add_parser(
+        "mark-speech-current",
+        help="Record that speech corrections match Japanese narration",
+    )
+    _add_project_arguments(mark_speech)
+    mark_speech.add_argument("--pages", required=True, help="Pages, e.g. 2,4-6")
+
     synthesize = subparsers.add_parser(
         "synthesize", help="Generate or reuse per-slide VOICEVOX WAV files"
     )
     _add_project_arguments(synthesize)
+    _add_reading_mode_argument(synthesize)
     synthesize.add_argument("--pages", help="Limit generation to pages, e.g. 2,4-6")
     add_voice_override_arguments(synthesize, include_pauses=True)
 
@@ -86,11 +105,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "embed", help="Embed current WAVs and Japanese narration notes into a new PPTX"
     )
     _add_project_arguments(embed)
+    _add_reading_mode_argument(embed)
     embed.add_argument("--output", type=Path, help="Output PPTX path (must not already exist)")
     embed.add_argument("--slide-pause", type=float, help="Override the post-audio page pause")
 
     play = subparsers.add_parser("play", help="Play or list generated slide audio")
     _add_project_arguments(play)
+    _add_reading_mode_argument(play)
     play.add_argument("--pages", help="Pages to play or list, e.g. 1,4-6")
     play.add_argument("--list", action="store_true", help="List per-slide and total duration")
 
@@ -110,7 +131,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _project(args: argparse.Namespace, parser: argparse.ArgumentParser) -> ProjectConfig:
     try:
-        return load_project_config(args.config)
+        project = load_project_config(args.config)
+        mode = getattr(args, "reading_mode", None)
+        if mode == "japanese":
+            return replace(project, reading_mode="japanese")
+        if mode == "kana":
+            return replace(project, reading_mode="kana")
+        if mode is not None:
+            raise ValueError(f"Unknown narration mode: {mode}")
+        return project
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
@@ -125,16 +154,18 @@ def _print_status(status: LectureStatus) -> None:
     print(f"Input: {status.input_path}")
     print(f"Work: {status.work_dir}")
     print(f"Slides: {status.analysis['slide_count']}")
+    print(f"Reading mode: {status.reading_mode}")
     if report["input_changed_since_analysis"]:
         print("Input PPTX changed; run 'slidenarrator analyze' before continuing.")
     _print_pages("Japanese narration missing", report["missing_japanese"])
     _print_pages("Teacher approval required", report["script_review_required"])
-    _print_pages("Kana narration missing", report["missing_reading"])
+    reading_label = "Kana narration" if status.reading_mode == "kana" else "Speech narration"
+    _print_pages(f"{reading_label} missing", report["missing_reading"])
     _print_pages(
-        "Kana narration may contain unconverted symbols/terms",
+        f"{reading_label} may contain notation requiring correction",
         report["reading_review"],
     )
-    _print_pages("Kana narration needs conversion/update", report["stale_reading"])
+    _print_pages(f"{reading_label} needs update", report["stale_reading"])
     _print_pages("WAV missing", report["missing_audio"])
     _print_pages("WAV needs regeneration", report["stale_audio"])
     if report["current_audio"]:
@@ -142,9 +173,11 @@ def _print_status(status: LectureStatus) -> None:
     estimate = report["estimated_duration_seconds"]
     if estimate["maximum"] > 0:
         print(
-            "Estimated narration duration (kana count, before synthesis): "
+            f"Estimated narration duration ({status.reading_mode}, before synthesis): "
             f"{estimate['minimum'] / 60:.1f}-{estimate['maximum'] / 60:.1f} min"
         )
+        if status.reading_mode == "japanese":
+            print("Japanese-script estimate is approximate; verify actual WAV duration.")
     if report["duration_target_exceeded"]:
         print(
             "Warning: estimated narration exceeds the "
@@ -172,7 +205,11 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         print(f"Analyzed {analysis['slide_count']} slides.")
         print(f"Work: {work_dir}")
         print("Japanese source of truth: " + str(work_dir / "narration.md"))
-        print("Kana source of truth: " + str(work_dir / "narration_kana.md"))
+        print("Reading mode: " + project.reading_mode)
+        if project.reading_mode == "kana":
+            print("Kana speech narration: " + str(work_dir / "narration_kana.md"))
+        else:
+            print("Optional speech corrections: " + str(work_dir / "narration_speech.md"))
         print(f"Slides with source speaker notes: {existing_scripts}")
         missing_scripts = [
             str(slide["page"])
@@ -231,6 +268,14 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print("Marked kana narration current for slides: " + ", ".join(map(str, pages)))
+        return
+
+    if args.command == "mark-speech-current":
+        try:
+            pages = mark_speech_current(args.pages, args.pptx, config=project)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print("Marked speech corrections current for slides: " + ", ".join(map(str, pages)))
         return
 
     if args.command == "synthesize":
@@ -321,7 +366,7 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             "--config",
             str(project.config_path),
             "--audio-root",
-            str(work_dir / "audio"),
+            str(audio_root_for_mode(work_dir, project.reading_mode)),
         ]
         if args.pages:
             play_args.extend(["--pages", args.pages])

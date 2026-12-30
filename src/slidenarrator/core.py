@@ -312,6 +312,36 @@ def estimate_speech_duration(
     return fastest, slowest
 
 
+def estimate_japanese_speech_duration(
+    text: str,
+    *,
+    speed: float,
+    sentence_pause: float,
+    paragraph_pause: float,
+) -> tuple[float, float]:
+    english_phrases = ENGLISH_PHRASE_PATTERN.findall(text)
+    japanese_text = ENGLISH_PHRASE_PATTERN.sub("", text)
+    kana_count = len(re.findall(r"[ぁ-ゖァ-ヶー]", japanese_text))
+    kanji_count = len(re.findall(r"[一-龯々〆]", japanese_text))
+    digit_count = len(re.findall(r"[0-9０-９]", japanese_text))
+    latin_count = len(re.findall(r"[A-Za-zＡ-Ｚａ-ｚ]", japanese_text))
+    english_words = sum(
+        len(re.findall(r"[A-Za-z]+(?:['’-][A-Za-z]+)*", phrase))
+        for phrase in english_phrases
+    )
+    if not any((kana_count, kanji_count, digit_count, latin_count, english_words)):
+        return 0.0, 0.0
+    pause_seconds = sum(
+        pause for _, pause in sentence_units(text, sentence_pause, paragraph_pause)
+    )
+    minimum_units = kana_count + kanji_count + digit_count + latin_count * 0.5
+    maximum_units = kana_count + kanji_count * 4 + digit_count * 4 + latin_count * 3
+    return (
+        minimum_units / (380 * speed) * 60 + english_words / 180 * 60 + pause_seconds,
+        maximum_units / (330 * speed) * 60 + english_words / 140 * 60 + pause_seconds,
+    )
+
+
 class VoicevoxClient:
     def __init__(self, url: str) -> None:
         self.url = url.rstrip("/")

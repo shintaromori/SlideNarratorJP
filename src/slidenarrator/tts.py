@@ -27,6 +27,8 @@ from .pronunciation import (
     sync_pronunciation_dictionary,
 )
 
+_JAPANESE_SEGMENT_CONTENT = re.compile(r"[ぁ-ゖァ-ヶ一-龯々A-Za-zＡ-Ｚａ-ｚ0-9０-９]")
+
 
 class SpeechEngine(Protocol):
     def synthesize_slide(self, text: str, output_path: Path) -> float: ...
@@ -64,13 +66,13 @@ def split_speech_segments(text: str) -> list[SpeechSegment]:
     cursor = 0
     for match in ENGLISH_PHRASE_PATTERN.finditer(text):
         japanese = text[cursor : match.start()].strip().strip("「」『』\"“”")
-        if re.search(r"[ぁ-ゖァ-ヶ一-龯々]", japanese):
+        if _JAPANESE_SEGMENT_CONTENT.search(japanese):
             segments.append(SpeechSegment("japanese", japanese))
         segments.append(SpeechSegment("english", match.group().strip()))
         cursor = match.end()
 
     japanese = text[cursor:].strip().strip("「」『』\"“”")
-    if re.search(r"[ぁ-ゖァ-ヶ一-龯々]", japanese):
+    if _JAPANESE_SEGMENT_CONTENT.search(japanese):
         segments.append(SpeechSegment("japanese", japanese))
     return segments
 
