@@ -1,10 +1,10 @@
 # SlideNarratorJP
 
-SlideNarratorJPは、PowerPoint講義資料から日本語の音声付きオンデマンド教材を生成するPython/uvプロジェクトです。GitHub CopilotなどのAIエージェントと連携して講義台本を作成・精査し、教員が確認・修正した `narration.md` を正本として扱います。Pythonパッケージ名とCLIコマンドは `slidenarrator` です。現在の開発版にはv1.1.0第1段階の変更が含まれますが、v1.1.0は未リリースです。
+SlideNarratorJPは、PowerPoint講義資料から日本語の音声付きオンデマンド教材を生成するPython/uvプロジェクトです。GitHub CopilotなどのAIエージェントと連携して講義台本を作成・精査し、教員が確認・修正した `narration.md` を正本として扱います。Pythonパッケージ名とCLIコマンドは `slidenarrator` です。現行の正式リリースはv1.1.0です。
 
-**現段階はmacOS専用です。** Windows対応は今後の課題であり、まだサポートしません。Linux対応はv1.1.0の対象外です。
+**v1.1.0はmacOS専用です。** Windows対応は将来の開発課題であり、まだサポートしません。Linux対応も対象外です。
 
-**English:** SlideNarratorJP creates narrated PowerPoint lectures with Copilot-assisted scripts. The unreleased v1.1.0 development version uses VOICEVOX for Japanese and macOS `say` for English passages. Currently only macOS is supported.
+**English:** SlideNarratorJP creates narrated PowerPoint lectures with Copilot-assisted scripts. The v1.1.0 release uses VOICEVOX for Japanese and macOS `say` for English passages. Currently only macOS is supported; Windows support is future work.
 
 ## 特徴
 

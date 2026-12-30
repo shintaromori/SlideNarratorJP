@@ -1,6 +1,6 @@
 [project]
 name = "slidenarrator"
-version = "1.0.0"
+version = "1.1.0"
 description = "SlideNarratorJP: Copilot-assisted lecture narration and audio PowerPoint production"
 readme = "README.md"
 requires-python = ">=3.12"
