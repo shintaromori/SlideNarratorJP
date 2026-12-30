@@ -287,15 +287,6 @@ def analyze_lecture(
                 "notes_sha256": slide["notes_sha256"],
             },
         )
-        if slide["page"] in seeded_readings:
-            state["kana_sources"].setdefault(
-                page_key,
-                {
-                    "japanese_sha256": sha256_text(narration[slide["page"]].body),
-                    "kana_sha256": sha256_text(reading[slide["page"]].body),
-                },
-            )
-
     write_json(work_dir / "analysis.json", analysis)
     _save_state(work_dir, state)
     return work_dir, analysis
@@ -367,8 +358,7 @@ def _audio_fingerprint(
 
 
 def audio_root_for_mode(work_dir: Path, reading_mode: ReadingMode) -> Path:
-    root = work_dir / "audio"
-    return root / "japanese" if reading_mode == "japanese" else root
+    return work_dir / "audio" / reading_mode
 
 
 def _active_audio_dir(
@@ -484,6 +474,7 @@ def get_lecture_status(
             kana_source = state["kana_sources"].get(page_key)
             kana_current = (
                 isinstance(kana_source, dict)
+                and kana_source.get("standard") == "case_b"
                 and kana_source.get("japanese_sha256") == japanese_hash
                 and kana_source.get("kana_sha256") == reading_hash
             )
@@ -629,6 +620,7 @@ def mark_readings_current(
                 f"Slide {page} must have both Japanese and kana narration first."
             )
         status.state["kana_sources"][str(page)] = {
+            "standard": "case_b",
             "japanese_sha256": sha256_text(japanese_text),
             "kana_sha256": sha256_text(reading_text),
             "marked_at": datetime.now(timezone.utc).isoformat(),

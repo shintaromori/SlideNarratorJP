@@ -81,7 +81,8 @@ def _build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--pages", required=True, help="Pages, e.g. 2,4-6")
 
     mark_kana = subparsers.add_parser(
-        "mark-kana-current", help="Record that kana narration matches Japanese narration"
+        "mark-kana-current",
+        help="Record that case-B kana narration matches Japanese narration",
     )
     _add_project_arguments(mark_kana)
     mark_kana.add_argument("--pages", required=True, help="Pages, e.g. 2,4-6")

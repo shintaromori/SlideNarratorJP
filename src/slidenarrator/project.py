@@ -24,7 +24,7 @@ class ProjectConfig:
     discipline_dictionaries: tuple[Path, ...]
     lecture_dictionaries: tuple[Path, ...]
     target_minutes: float
-    reading_mode: ReadingMode = "japanese"
+    reading_mode: ReadingMode = "kana"
 
 
 def _table(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -104,7 +104,7 @@ def load_project_config(config_path: Path | None = None) -> ProjectConfig:
         or target_minutes < 0
     ):
         raise ValueError("[workflow].target_minutes must be a finite number >= 0.")
-    configured_mode = workflow.get("reading_mode", "japanese")
+    configured_mode = workflow.get("reading_mode", "kana")
     if configured_mode == "japanese":
         reading_mode: ReadingMode = "japanese"
     elif configured_mode == "kana":

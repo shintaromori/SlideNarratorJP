@@ -108,7 +108,6 @@ reading_mode = "kana"
             discipline_dictionaries=(),
             lecture_dictionaries=(),
             target_minutes=0.0,
-            reading_mode="kana",
         )
 
     def tearDown(self) -> None:
@@ -225,6 +224,23 @@ with patch("shutil.which", side_effect=AssertionError("Unexpected renderer looku
         self.assertIn("## Slide 3:", narration)
         self.assertIn("ひらがなのだいほんです。", reading)
         self.assertNotIn("既存の日本語台本です。", reading)
+        narration_sections = parse_slide_markdown(narration, label="narration")
+        reading_sections = parse_slide_markdown(reading, label="kana")
+        state_path = work_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["kana_sources"]["2"] = {
+            "japanese_sha256": hashlib.sha256(
+                narration_sections[2].body.encode("utf-8")
+            ).hexdigest(),
+            "kana_sha256": hashlib.sha256(
+                reading_sections[2].body.encode("utf-8")
+            ).hexdigest(),
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(
+            get_lecture_status(pptx, config=self.project).report["stale_reading"],
+            [2],
+        )
 
         edited = narration.replace(
             "既存の日本語台本です。", "教員が修正した正本です。"
@@ -355,7 +371,7 @@ with patch("shutil.which", side_effect=AssertionError("Unexpected renderer looku
             patch("slidenarrator.workflow.VoicevoxEngine", engine_factory),
         ):
             synthesize_audio(pptx, config=self.project, settings=settings)
-            audio_dir = work_dir / "audio" / pptx.stem
+            audio_dir = work_dir / "audio" / "kana" / pptx.stem
             first_page_hash = (audio_dir / "slide_001.wav").read_bytes()
             second_page_hash = (audio_dir / "slide_002.wav").read_bytes()
             engine.synthesize_slide.reset_mock()
@@ -516,14 +532,111 @@ with patch("shutil.which", side_effect=AssertionError("Unexpected renderer looku
         self.assertEqual(changed["stale_reading"], [1])
         self.assertEqual(changed["script_review_required"], [1])
 
+    def test_case_b_regenerates_case_a_audio_and_preserves_canonical_notes(self) -> None:
+        pptx = _make_presentation(
+            self.input_dir / "case-cache.pptx", ["正本の文章です。"]
+        )
+        work_dir = self._analyze(pptx)
+        approve_scripts("1", pptx, config=self.project)
+        narration_path = work_dir / "narration.md"
+        original_narration = narration_path.read_text(encoding="utf-8")
+        legacy_audio_dir = work_dir / "audio" / pptx.stem
+        legacy_audio_dir.mkdir(parents=True)
+        legacy_audio = legacy_audio_dir / "slide_001.wav"
+        legacy_audio_bytes = _wav_bytes(1.0)
+        legacy_audio.write_bytes(legacy_audio_bytes)
+        kana_path = work_dir / "narration_kana.md"
+        title = parse_slide_markdown(original_narration, label="narration")[1].title
+        settings = Settings(sentence_pause=0, paragraph_pause=0, slide_pause=0.25)
+        factory, _ = self._voice_engine()
+
+        kana_path.write_text(
+            render_slide_markdown(
+                "case cache",
+                [(1, title, "せいほん の ぶんしょうです。")],
+            ),
+            encoding="utf-8",
+        )
+        mark_readings_current("1", pptx, config=self.project)
+        with patch("slidenarrator.workflow.VoicevoxEngine", factory):
+            case_a = synthesize_audio(pptx, config=self.project, settings=settings)
+
+        case_a_fingerprint = case_a["generated"]["1"]["fingerprint"]
+        case_a_version = (
+            work_dir
+            / "audio"
+            / "versions"
+            / "slide_001"
+            / f"{case_a_fingerprint}.wav"
+        )
+        case_a_bytes = case_a_version.read_bytes()
+        self.assertFalse(case_a["generated"]["1"]["reused"])
+
+        kana_path.write_text(
+            render_slide_markdown(
+                "case cache",
+                [(1, title, "せいほんのぶんしょうです。")],
+            ),
+            encoding="utf-8",
+        )
+        mark_readings_current("1", pptx, config=self.project)
+        self.assertEqual(
+            get_lecture_status(pptx, config=self.project, settings=settings).report[
+                "stale_audio"
+            ],
+            [1],
+        )
+        with patch("slidenarrator.workflow.VoicevoxEngine", factory):
+            case_b = synthesize_audio(pptx, config=self.project, settings=settings)
+
+        self.assertFalse(case_b["generated"]["1"]["reused"])
+        self.assertNotEqual(
+            case_b["generated"]["1"]["fingerprint"], case_a_fingerprint
+        )
+        self.assertTrue(case_a_version.is_file())
+        self.assertEqual(case_a_version.read_bytes(), case_a_bytes)
+        self.assertEqual(legacy_audio.read_bytes(), legacy_audio_bytes)
+        self.assertEqual(narration_path.read_text(encoding="utf-8"), original_narration)
+
+        case_c_project = replace(self.project, reading_mode="japanese")
+        with patch("slidenarrator.workflow.VoicevoxEngine", factory):
+            case_c = synthesize_audio(
+                pptx, config=case_c_project, settings=settings
+            )
+            embedded = embed_lecture(
+                pptx, config=self.project, settings=settings
+            )
+        self.assertFalse(case_c["generated"]["1"]["reused"])
+        self.assertNotEqual(
+            case_c["generated"]["1"]["fingerprint"],
+            case_b["generated"]["1"]["fingerprint"],
+        )
+        self.assertTrue(
+            (
+                work_dir
+                / "audio"
+                / "japanese"
+                / pptx.stem
+                / "slide_001.wav"
+            ).is_file()
+        )
+        self.assertEqual(
+            Presentation(embedded["output"])
+            .slides[0]
+            .notes_slide.notes_text_frame.text.strip(),
+            parse_slide_markdown(original_narration, label="narration")[1].body,
+        )
+        self.assertEqual(narration_path.read_text(encoding="utf-8"), original_narration)
+
     def test_mode_cache_preserves_and_reuses_v1_kana_audio(self) -> None:
         pptx = _make_presentation(self.input_dir / "modes.pptx", ["おなじです。"])
         work_dir = self._analyze(pptx)
+        mark_readings_current("1", pptx, config=self.project)
         settings = Settings(sentence_pause=0, paragraph_pause=0)
         factory, engine = self._voice_engine()
         with patch("slidenarrator.workflow.VoicevoxEngine", factory):
             synthesize_audio(pptx, config=self.project, settings=settings)
-        kana_path = work_dir / "audio" / pptx.stem / "slide_001.wav"
+        kana_path = work_dir / "audio" / "kana" / pptx.stem / "slide_001.wav"
         old_bytes = kana_path.read_bytes()
 
         status = get_lecture_status(pptx, config=self.project, settings=settings)
@@ -669,38 +782,43 @@ with patch("shutil.which", side_effect=AssertionError("Unexpected renderer looku
             get_lecture_status(pptx, config=project).report["script_review_required"], []
         )
 
-    def test_cli_can_select_standard_or_legacy_mode(self) -> None:
+    def test_cli_defaults_to_case_b_and_allows_case_c_override(self) -> None:
         pptx = _make_presentation(self.input_dir / "cli-modes.pptx", ["日本語の文章です。"])
         self._analyze(pptx)
-        for mode, expected_missing in (("japanese", False), ("kana", True)):
+        for requested_mode, expected_mode, expected_missing in (
+            (None, "kana", True),
+            ("japanese", "japanese", False),
+        ):
+            command = [
+                sys.executable,
+                "-m",
+                "slidenarrator",
+                "status",
+                "--config",
+                str(self.config_path),
+                "--pptx",
+                str(pptx),
+            ]
+            if requested_mode is not None:
+                command.extend(["--reading-mode", requested_mode])
             result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "slidenarrator",
-                    "status",
-                    "--config",
-                    str(self.config_path),
-                    "--pptx",
-                    str(pptx),
-                    "--reading-mode",
-                    mode,
-                ],
+                command,
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"Reading mode: {mode}", result.stdout)
+            self.assertIn(f"Reading mode: {expected_mode}", result.stdout)
             self.assertEqual("Kana narration missing: 1" in result.stdout, expected_missing)
 
-    def test_reading_mode_defaults_to_japanese_and_rejects_invalid_values(self) -> None:
+    def test_reading_mode_defaults_to_kana_and_rejects_invalid_values(self) -> None:
+        self.assertEqual(self.project.reading_mode, "kana")
         self.assertEqual(load_project_config(self.config_path).reading_mode, "kana")
         original = self.config_path.read_text(encoding="utf-8")
         self.config_path.write_text(
             original.replace('reading_mode = "kana"\n', ""), encoding="utf-8"
         )
-        self.assertEqual(load_project_config(self.config_path).reading_mode, "japanese")
+        self.assertEqual(load_project_config(self.config_path).reading_mode, "kana")
         self.config_path.write_text(
             original.replace('reading_mode = "kana"', 'reading_mode = "unknown"'),
             encoding="utf-8",
